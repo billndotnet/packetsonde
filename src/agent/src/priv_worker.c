@@ -320,8 +320,15 @@ static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_le
      * runs as root, so SO_RCVBUFFORCE bypasses net.core.rmem_max; fall back to SO_RCVBUF. Best-effort. */
     {
         int rcvbuf = 16 * 1024 * 1024; /* 16 MB */
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf)) < 0 &&
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF,      &rcvbuf, sizeof(rcvbuf)) < 0) {
+        int forced = -1;
+#ifdef SO_RCVBUFFORCE
+        /* Linux + root: SO_RCVBUFFORCE bypasses net.core.rmem_max. The macro
+         * is Linux-only (undefined on macOS/BSD), so guard it at compile time
+         * and fall through to plain SO_RCVBUF everywhere else. */
+        forced = setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rcvbuf, sizeof(rcvbuf));
+#endif
+        if (forced < 0 &&
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) < 0) {
             ps_warn("priv_worker: SO_RCVBUF(FORCE) failed: %s", strerror(errno));
         }
     }
