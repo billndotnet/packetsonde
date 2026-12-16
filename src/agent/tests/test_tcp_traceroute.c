@@ -449,6 +449,45 @@ static void test_synack_validation(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* Review H12: ICMP admin-prohibited quoting our SYN ends the TCP trace. */
+static void test_tcp_unreachable_ends_trace(void)
+{
+    printf("test_tcp_unreachable_ends_trace:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "TU");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.2");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+
+    uint8_t pkt[56]; memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a; inet_pton(AF_INET, "10.7.7.7", &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = 3; pkt[21] = 13;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_TCP;
+    inet_pton(AF_INET, "127.0.0.2", &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(port), dp = htons(443); uint32_t sq = htonl(1);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2); memcpy(pkt + 52, &sq, 4);
+    tcp_tr_on_response(&ctx, pkt, sizeof(pkt), 0, st->icmp_sock4);
+
+    CHECK(!st->jobs[0].active, "tcp unreach: job ends at the prohibiting hop");
+    int kind = 0, reason = 0;
+    for (int i = 0; i < g_tpub_n; i++) {
+        if (strstr(g_tpub[i].json, "\"reply_kind\":\"unreachable\"")) kind = 1;
+        if (strstr(g_tpub[i].json, "\"reason\":\"unreachable\"")) reason = 1;
+    }
+    CHECK(kind, "tcp unreach: hop annotated reply_kind=unreachable");
+    CHECK(reason, "tcp unreach: complete reason=unreachable");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -461,6 +500,7 @@ int main(void)
     test_wire_probe_checksum();
     test_learn_src_loopback();
     test_synack_validation();
+    test_tcp_unreachable_ends_trace();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

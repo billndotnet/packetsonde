@@ -47,6 +47,7 @@
 
 /* ICMP type constants */
 #define ICMP_TYPE_TIME_EXCEEDED   11
+#define ICMP_TYPE_DEST_UNREACH    3
 
 /* TCP flag bits */
 #define TCP_FLAG_SYN  0x02
@@ -235,6 +236,8 @@ struct tcp_parse_result {
     int      valid;
     int      is_time_exceeded;   /* 1 = ICMP TTL expired, 0 = TCP reply */
     int      is_rst;             /* 1 = RST (also counts as reached) */
+    int      is_unreach;         /* 1 = ICMP destination unreachable quoting our SYN */
+    uint8_t  icmp_type, icmp_code;
     uint16_t job_src_port;       /* TCP src port identifying job index */
     uint32_t hop_seq;            /* TCP seq number identifying hop */
     uint32_t ack;                /* TCP reply: acknowledgement number */
@@ -282,7 +285,14 @@ static struct tcp_parse_result parse_icmp_time_exceeded_v4(const uint8_t *pkt,
     uint8_t type = icmp[0];
     uint8_t code = icmp[1];
 
-    if (type != ICMP_TYPE_TIME_EXCEEDED || code != 0) return res;
+    /* Destination unreachable (admin-prohibited, host/net/port unreach)
+     * quotes the SYN like time-exceeded does and ends the path (H12). */
+    int is_te = (type == ICMP_TYPE_TIME_EXCEEDED && code == 0);
+    int is_un = (type == ICMP_TYPE_DEST_UNREACH);
+    if (!is_te && !is_un) return res;
+    res.is_unreach = is_un;
+    res.icmp_type  = type;
+    res.icmp_code  = code;
 
     /*
      * ICMP Time Exceeded body:
@@ -381,7 +391,8 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
                              int hop_number, const char *addr,
                              const char *hostname,
                              const struct tcp_probe_slot *probes,
-                             int n_probes, int is_filtered)
+                             int n_probes, int is_filtered,
+                             const struct tcp_parse_result *pr)
 {
     char buf[1024];
     struct ps_json j;
@@ -404,6 +415,11 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
     ps_json_array_end(&j);
 
     ps_json_key_bool(&j, "is_filtered", is_filtered);
+    if (pr && pr->is_unreach) {      /* additive annotation */
+        ps_json_key_string(&j, "reply_kind", "unreachable");
+        ps_json_key_int(&j, "icmp_type", pr->icmp_type);
+        ps_json_key_int(&j, "icmp_code", pr->icmp_code);
+    }
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -413,7 +429,7 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
 
 static void tcp_publish_complete(ps_module_ctx_t *ctx,
                                   const struct tcp_trace_job *job,
-                                  int reached, int hop_count)
+                                  int reached, int hop_count, const char *reason)
 {
     char buf[512];
     struct ps_json j;
@@ -425,6 +441,7 @@ static void tcp_publish_complete(ps_module_ctx_t *ctx,
     ps_json_key_string(&j, "dest_ip",             job->dest_addr_str);
     ps_json_key_bool  (&j, "reached_destination", reached);
     ps_json_key_int   (&j, "hop_count",            hop_count);
+    if (reason) ps_json_key_string(&j, "reason",   reason);   /* additive */
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -531,7 +548,7 @@ static void tcp_send_probes(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
 
 static void tcp_advance_hop(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
                              struct tcp_trace_job *job, const char *hop_addr,
-                             int is_filtered)
+                             int is_filtered, const struct tcp_parse_result *pr)
 {
     char hostname[NI_MAXHOST];
     if (is_filtered || hop_addr == NULL || hop_addr[0] == '\0') {
@@ -544,10 +561,13 @@ static void tcp_advance_hop(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
                     hop_addr ? hop_addr : "",
                     hostname,
                     job->probes, TCP_TR_PROBES,
-                    is_filtered);
+                    is_filtered, pr);
 
-    if (job->reached || job->cur_hop >= job->max_hops) {
-        tcp_publish_complete(ctx, job, job->reached, job->cur_hop);
+    const int unreach = pr && pr->is_unreach;
+    if (job->reached || unreach || job->cur_hop >= job->max_hops) {
+        const char *reason = unreach && !job->reached ? "unreachable"
+                           : job->reached ? "reached" : "max_hops";
+        tcp_publish_complete(ctx, job, job->reached, job->cur_hop, reason);
         memset(job, 0, sizeof(*job));  /* free the slot */
         return;
     }
@@ -737,8 +757,11 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             }
             if (!recorded) continue;
 
-            /* Advance to next hop — not reached yet */
-            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */);
+            /* Unreachable from the destination itself (e.g. port or
+             * admin-prohibited on the host) still means we reached it. */
+            if (pr.is_unreach && strcmp(pr.src_addr, tj->dest_addr_str) == 0)
+                tj->reached = 1;
+            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, &pr);
             break;
         }
 
@@ -776,7 +799,7 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             if (!recorded) continue;
 
             tj->reached = 1;
-            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */);
+            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, NULL);
             break;
         }
     }
@@ -805,7 +828,7 @@ static void tcp_tr_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
         if (all_timed_out) {
             ps_debug("tcp_traceroute: hop %d timed out for job '%s'",
                      tj->cur_hop, tj->job_id);
-            tcp_advance_hop(ctx, st, tj, NULL, 1 /* filtered */);
+            tcp_advance_hop(ctx, st, tj, NULL, 1 /* filtered */, NULL);
         }
     }
 }
