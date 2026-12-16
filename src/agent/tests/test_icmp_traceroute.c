@@ -381,6 +381,51 @@ static void test_truncated_packets(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+
+/* Review H12: ICMP destination-unreachable quoting our probe ends the trace
+ * at that hop, with the responder address and the ICMP type/code. */
+static void test_unreachable_ends_trace(void)
+{
+    printf("test_unreachable_ends_trace:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+
+    struct ps_job a = make_job("U", "192.0.2.50", "icmp");
+    CHECK(tr_on_job(&ctx, &a) == 0, "unreach: job starts");
+    struct trace_job *j = job_by_id(st, "U");
+    uint16_t id = j->probe_id;
+
+    uint8_t pkt[64];
+    uint32_t n = make_te_v4(pkt, "10.0.0.1", "192.0.2.50", ICMP_TYPE_TIME_EXCEEDED, 0, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    /* Hop 2: firewall says admin-prohibited (type 3 code 13). */
+    n = make_te_v4(pkt, "10.0.0.254", "192.0.2.50", ICMP_TYPE_DEST_UNREACH, 13, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+
+    /* Hops 3-4 never answer, but the trace must end now, not wait or go on. */
+    CHECK(job_by_id(st, "U") == NULL, "unreach: job finished immediately");
+    CHECK(count_pub("traceroute.hop", NULL) == 2, "unreach: exactly 2 hops published");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"10.0.0.254\"") == 1, "unreach: hop 2 has responder address");
+    CHECK(count_pub("traceroute.hop", "\"reply_kind\":\"unreachable\"") == 1, "unreach: reply_kind=unreachable");
+    CHECK(count_pub("traceroute.hop", "\"icmp_type\":3,\"icmp_code\":13") == 1, "unreach: icmp type/code");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":false") == 2, "unreach: hop not reported as filtered");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":false") == 1, "unreach: complete not reached");
+    CHECK(count_pub("traceroute.complete", "\"hop_count\":2") == 1, "unreach: hop_count=2");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"unreachable\"") == 1, "unreach: reason=unreachable");
+    tr_shutdown(&ctx);
+
+    /* Unreachable from the destination itself counts as reached. */
+    fake_ctx_init(&ctx); tr_init(&ctx); st = ctx.userdata;
+    struct ps_job b = make_job("V", "192.0.2.51", "icmp");
+    tr_on_job(&ctx, &b);
+    j = job_by_id(st, "V"); id = j->probe_id;
+    n = make_te_v4(pkt, "192.0.2.51", "192.0.2.51", ICMP_TYPE_DEST_UNREACH, 10, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "unreach: from destination => reached");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -391,6 +436,7 @@ int main(void)
     test_foreign_icmp_ignored();
     test_truncated_packets();
     test_paris_same_destination_concurrent();
+    test_unreachable_ends_trace();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
