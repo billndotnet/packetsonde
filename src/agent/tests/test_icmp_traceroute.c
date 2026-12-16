@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -37,6 +38,132 @@ static int tests_passed = 0;
         printf("  FAIL: %s  (line %d)\n", msg, __LINE__); \
     } \
 } while(0)
+
+
+/* ------------------------------------------------------------------ */
+/* Fake module context: drive the real state machine without sockets    */
+/* ------------------------------------------------------------------ */
+
+#define FAKE_MAX_PUB 256
+static struct { char channel[64]; char json[1024]; } g_pub[FAKE_MAX_PUB];
+static int g_pub_n;
+static int g_next_handle;
+
+static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return g_next_handle++; }
+static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
+                         const uint8_t *pkt, uint32_t len)
+{ (void)c; (void)h; (void)ttl; (void)d; (void)pkt; (void)len; return 0; }
+static int fake_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
+{
+    (void)c;
+    if (g_pub_n < FAKE_MAX_PUB) {
+        snprintf(g_pub[g_pub_n].channel, sizeof(g_pub[0].channel), "%s", ch);
+        size_t k = n < sizeof(g_pub[0].json) - 1 ? n : sizeof(g_pub[0].json) - 1;
+        memcpy(g_pub[g_pub_n].json, json, k);
+        g_pub[g_pub_n].json[k] = '\0';
+        g_pub_n++;
+    }
+    return 1;
+}
+
+static void fake_ctx_init(ps_module_ctx_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->create_raw_socket = fake_create_raw;
+    c->send_raw          = fake_send_raw;
+    c->publish           = fake_publish;
+    g_pub_n = 0;
+    g_next_handle = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);   /* no DNS in unit tests */
+}
+
+static int count_pub(const char *channel, const char *needle)
+{
+    int n = 0;
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].channel, channel) == 0 && (!needle || strstr(g_pub[i].json, needle)))
+            n++;
+    return n;
+}
+
+static struct trace_job *job_by_id(struct icmp_tr_state *st, const char *id)
+{
+    for (int i = 0; i < ICMP_TR_MAX_JOBS; i++)
+        if (st->jobs[i].active && strcmp(st->jobs[i].job_id, id) == 0) return &st->jobs[i];
+    return NULL;
+}
+
+/* Build an IPv4 ICMP time-exceeded quoting an echo request (id, seq) to target. */
+static uint32_t make_te_v4(uint8_t *pkt, const char *router, const char *target,
+                           uint8_t type, uint8_t code, uint16_t id, uint16_t seq)
+{
+    memset(pkt, 0, 56);
+    pkt[0] = 0x45; pkt[8] = 64; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a;
+    inet_pton(AF_INET, router, &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = type; pkt[21] = code;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_ICMP;
+    inet_pton(AF_INET, target, &a); memcpy(pkt + 44, &a, 4);
+    pkt[48] = ICMP_TYPE_ECHO_REQUEST;
+    uint16_t idn = htons(id), sn = htons(seq);
+    memcpy(pkt + 52, &idn, 2); memcpy(pkt + 54, &sn, 2);
+    return 56;
+}
+
+static struct ps_job make_job(const char *id, const char *dst, const char *method)
+{
+    struct ps_job j;
+    memset(&j, 0, sizeof(j));
+    snprintf(j.job_id, sizeof(j.job_id), "%s", id);
+    snprintf(j.destination, sizeof(j.destination), "%s", dst);
+    snprintf(j.method, sizeof(j.method), "%s", method);
+    j.max_hops = 30;
+    j.af = 4;
+    return j;
+}
+
+/* Review H8: two concurrent Paris jobs to one destination must not share an
+ * ICMP id, and each must receive its own replies. */
+static void test_paris_same_destination_concurrent(void)
+{
+    printf("test_paris_same_destination_concurrent:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    CHECK(tr_init(&ctx) == 0, "paris2: init");
+    struct icmp_tr_state *st = ctx.userdata;
+
+    struct ps_job a = make_job("A", "192.0.2.9", "paris");
+    struct ps_job b = make_job("B", "192.0.2.9", "paris");
+    CHECK(tr_on_job(&ctx, &a) == 0 && tr_on_job(&ctx, &b) == 0, "paris2: both jobs start");
+    struct trace_job *ja = job_by_id(st, "A"), *jb = job_by_id(st, "B");
+    CHECK(ja && jb, "paris2: both jobs active");
+    CHECK(ja->paris_id != jb->paris_id, "paris2: distinct ICMP ids for same destination");
+
+    /* Re-trace stability: a lone Paris job to a destination keeps the
+     * per-destination id (same as job A got). */
+    uint16_t a_id = ja->paris_id;
+
+    /* Hop 1 replies for B only. */
+    uint8_t pkt[64];
+    uint32_t n = make_te_v4(pkt, "10.0.0.1", "192.0.2.9", ICMP_TYPE_TIME_EXCEEDED, 0, jb->paris_id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(jb->win[0].replied == 1, "paris2: B's reply recorded on B");
+    CHECK(ja->win[0].replied == 0, "paris2: B's reply NOT stolen by A");
+
+    n = make_te_v4(pkt, "10.0.0.2", "192.0.2.9", ICMP_TYPE_TIME_EXCEEDED, 0, ja->paris_id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(ja->win[0].replied == 1 && strcmp(ja->win[0].addr, "10.0.0.2") == 0,
+          "paris2: A's reply recorded on A");
+
+    /* Finish A and start C to the same destination: C reuses A's stable id
+     * as long as it doesn't collide with still-active B. */
+    memset(ja, 0, sizeof(*ja));
+    struct ps_job c = make_job("C", "192.0.2.9", "paris");
+    CHECK(tr_on_job(&ctx, &c) == 0, "paris2: third job starts");
+    CHECK(job_by_id(st, "C")->paris_id == a_id, "paris2: per-destination id reused when free");
+
+    tr_shutdown(&ctx);
+}
 
 /* ------------------------------------------------------------------ */
 /* Test 1: ICMPv4 checksum validity                                     */
@@ -263,6 +390,7 @@ int main(void)
     test_parse_echo_reply_v4();
     test_foreign_icmp_ignored();
     test_truncated_packets();
+    test_paris_same_destination_concurrent();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

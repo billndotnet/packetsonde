@@ -4,9 +4,10 @@
  * Replaces the Python+nmap agent. Supports IPv4 and IPv6.
  * Up to 8 concurrent trace jobs, 3 probes per hop, 3-second timeout.
  *
- * Probe identifier: per-trace unique ICMP id (classic) or per-destination
- *   paris_id (Paris). Each trace/process accepts only replies bearing its own
- *   id, so concurrent traceroute processes don't capture each other's replies.
+ * Probe identifier: per-trace unique ICMP id (classic) or paris_id (Paris:
+ *   per-destination hash, bumped to a free value if another ACTIVE job already
+ *   uses it). Each trace accepts only replies bearing its own id, so
+ *   concurrent traces don't capture each other's replies.
  * Sequence number: hop number (1-based).
  */
 
@@ -568,6 +569,25 @@ static void resolve_hostname(int af, const char *addr_str,
 /* Job management                                                       */
 /* ------------------------------------------------------------------ */
 
+/* Return `cand` if no other active job uses it as its effective ICMP id
+ * (paris_id for Paris jobs, probe_id for classic), else the next free id.
+ * Never returns 0. `self` is the slot being set up (ignored in the scan). */
+static uint16_t icmp_unique_id(const struct icmp_tr_state *st,
+                               const struct trace_job *self, uint16_t cand)
+{
+    for (int attempt = 0; attempt < 0x10000; attempt++, cand++) {
+        if (cand == 0) continue;
+        int clash = 0;
+        for (int i = 0; i < ICMP_TR_MAX_JOBS && !clash; i++) {
+            const struct trace_job *o = &st->jobs[i];
+            if (o == self || !o->active) continue;
+            if ((o->paris ? o->paris_id : o->probe_id) == cand) clash = 1;
+        }
+        if (!clash) return cand;
+    }
+    return 1; /* unreachable: at most ICMP_TR_MAX_JOBS ids are in use */
+}
+
 static struct trace_job *find_free_job(struct icmp_tr_state *st)
 {
     for (int i = 0; i < ICMP_TR_MAX_JOBS; i++) {
@@ -789,7 +809,8 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
      * many traceroute processes run concurrently, each only accepts its own
      * echo replies (raw ICMP sockets receive a copy of every reply on the
      * host). Derive from PID + a per-job counter + a random word so distinct
-     * processes AND distinct jobs within a process differ.
+     * processes AND distinct jobs within a process differ, then make sure no
+     * other active job in this process already uses it.
      */
     {
         static int seeded = 0;
@@ -800,19 +821,23 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
         }
         uint16_t rand16 = (uint16_t)(rand() & 0xFFFF);
         uint16_t pid16  = (uint16_t)(((unsigned)getpid() << 4) & 0xFFFF);
-        tj->probe_id = (uint16_t)(pid16 ^ (job_counter++ & 0xFFFF) ^ rand16);
-        if (tj->probe_id == 0) tj->probe_id = 1;  /* never zero */
+        uint16_t cand   = (uint16_t)(pid16 ^ (job_counter++ & 0xFFFF) ^ rand16);
+        tj->probe_id = icmp_unique_id(st, tj, cand);
     }
 
-    /* Paris mode: derive a per-destination flow ID from the destination
-     * address so all probes to the same target hash identically at ECMP
-     * routers. Use a simple hash of the address string. */
+    /* Paris mode: the ICMP id must be constant WITHIN a trace. Prefer a
+     * per-destination hash so successive re-traces of one target keep the
+     * same flow identity (stable ECMP path across re-traces, which the
+     * client's path-history diff relies on) -- but it must also be unique
+     * among ACTIVE jobs: two concurrent Paris jobs to the same destination
+     * used to share id, seq and destination, so every reply went to the
+     * lower slot and the other job saw an all-dark path (review H8). On a
+     * collision, icmp_unique_id() picks the next free id. */
     if (is_paris) {
         uint32_t h = 5381;
         for (const char *p = tj->dest_addr_str; *p; p++)
             h = ((h << 5) + h) + (uint8_t)*p;
-        tj->paris_id = (uint16_t)(h & 0xFFFF);
-        if (tj->paris_id == 0) tj->paris_id = 1; /* avoid zero */
+        tj->paris_id = icmp_unique_id(st, tj, (uint16_t)(h & 0xFFFF));
     }
 
     ps_info("icmp_traceroute: starting job '%s' -> '%s' (%s) max_hops=%d af=%s%s",
