@@ -355,6 +355,11 @@ static void ps_sweep_drain(void)
     }
 }
 
+/* Max ports dispatched from one probe.request: udp/tls probes block the loop
+ * for up to 3 s / 10 s each, so an unbounded list could freeze the agent for
+ * hours (review H2). */
+#define PS_PROBE_MAX_PORTS 256
+
 /* Max priv-worker messages dispatched per event-loop iteration. */
 #define PS_MAIN_PRIV_DRAIN_MAX 512
 
@@ -504,7 +509,7 @@ static void on_ipc_frame(int client_fd, const char *channel,
 
         int port_count = 0;
         const char *cur = ports_start + 1;
-        while (cur < ports_end) {
+        while (cur < ports_end && port_count < PS_PROBE_MAX_PORTS) {
             /* Skip whitespace and commas */
             while (cur < ports_end &&
                    (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == ','))
@@ -526,12 +531,15 @@ static void on_ipc_frame(int client_fd, const char *channel,
                 ps_info("main: dispatching probe job '%s' → %s:%d proto=%s",
                         job_id, address, port, proto);
 
+                /* Only the probe modules: tcp_traceroute/udp_traceroute also
+                 * accept method "tcp"/"udp", so dispatching to every module
+                 * started a full traceroute per probed port (review H2). */
                 for (int i = 0; i < g_registry.count; i++) {
                     struct ps_module_instance *inst = &g_registry.instances[i];
                     if (!inst->enabled) continue;
-                    if (inst->module->on_job) {
-                        inst->module->on_job(&inst->ctx, &job);
-                    }
+                    if (!inst->module->on_job) continue;
+                    if (!strstr(inst->module->name, "_probe")) continue;
+                    inst->module->on_job(&inst->ctx, &job);
                 }
                 port_count++;
                 cur += consumed;
@@ -542,6 +550,8 @@ static void on_ipc_frame(int client_fd, const char *channel,
 
         if (port_count == 0)
             ps_warn("main: probe.request contained no valid ports");
+        else if (port_count >= PS_PROBE_MAX_PORTS && cur < ports_end)
+            ps_warn("main: probe.request capped at %d ports", PS_PROBE_MAX_PORTS);
     } else if (strcmp(channel, "sweep.request") == 0) {
         /*
          * Bulk-ICMP reachability sweep (tactical discovery/monitoring), distinct from
