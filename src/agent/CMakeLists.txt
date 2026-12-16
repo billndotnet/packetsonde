@@ -205,6 +205,14 @@ target_include_directories(test_priv_stream_integrity PRIVATE
 target_link_libraries(test_priv_stream_integrity PRIVATE packetsonde_lib pthread)
 add_test(NAME test_priv_stream_integrity COMMAND test_priv_stream_integrity)
 
+# Dublin traceroute state machine (review H7/H11/H12)
+add_executable(test_dublin_traceroute tests/test_dublin_traceroute.c src/platform/unix.c src/rdns.c)
+target_include_directories(test_dublin_traceroute PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_dublin_traceroute PRIVATE packetsonde_lib pthread)
+target_compile_definitions(test_dublin_traceroute PRIVATE PS_DUBLIN_TRACEROUTE_TESTING=1)
+add_test(NAME test_dublin_traceroute COMMAND test_dublin_traceroute)
+
 # Non-blocking reverse DNS cache for traceroute hops (review H4)
 add_executable(test_rdns tests/test_rdns.c src/rdns.c)
 target_include_directories(test_rdns PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
