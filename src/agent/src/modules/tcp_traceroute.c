@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <errno.h>
 
 #include <sys/socket.h>
@@ -80,6 +81,7 @@ struct tcp_trace_job {
     int      probes_replied;         /* count of replies received for cur_hop */
 
     int      reached;                /* destination responded */
+    struct in_addr src4;             /* our source address toward dest (0 = unknown) */
 };
 
 struct tcp_tr_state {
@@ -168,6 +170,7 @@ static uint16_t tcp_checksum_v4(const struct in_addr *src,
 static uint32_t build_tcpv4_probe(uint8_t *buf, size_t bufsz,
                                    uint8_t ttl,
                                    const struct sockaddr_in *dst,
+                                   const struct in_addr *src,
                                    uint16_t src_port,
                                    uint16_t dst_port,
                                    uint32_t seq_num)
@@ -188,7 +191,11 @@ static uint32_t build_tcpv4_probe(uint8_t *buf, size_t bufsz,
     iph->ip_ttl = ttl;
     iph->ip_p   = IPPROTO_TCP;
     iph->ip_dst = dst->sin_addr;
-    /* ip_src left 0 — kernel fills it */
+    /* With IP_HDRINCL the kernel fills ip_src only when it is 0, and it never
+     * recomputes the TCP checksum. So put our real source address in the
+     * header and checksum over the same address (review H10). If src is
+     * unknown (0) we fall back to the old behaviour. */
+    if (src) iph->ip_src = *src;
     /* ip_sum left 0 — kernel fills it when IP_HDRINCL is set */
 
     /* ---- TCP header (20 bytes) ---- */
@@ -208,10 +215,10 @@ static uint32_t build_tcpv4_probe(uint8_t *buf, size_t bufsz,
     memcpy(tcp + 14, &win, 2);  /* window size */
     /* checksum and urgent pointer left 0 for now */
 
-    /* Compute TCP checksum */
-    struct in_addr src_zero;
-    src_zero.s_addr = 0;  /* kernel will fill src; use 0 for checksum (Linux recalculates) */
-    uint16_t cksum = tcp_checksum_v4(&src_zero, &dst->sin_addr, tcp, 20);
+    /* TCP checksum over the pseudo-header with the source we put in ip_src. */
+    struct in_addr src_used;
+    src_used.s_addr = src ? src->s_addr : 0;
+    uint16_t cksum = tcp_checksum_v4(&src_used, &dst->sin_addr, tcp, 20);
     memcpy(tcp + 16, &cksum, 2);
 
     return 40;
@@ -230,6 +237,8 @@ struct tcp_parse_result {
     int      is_rst;             /* 1 = RST (also counts as reached) */
     uint16_t job_src_port;       /* TCP src port identifying job index */
     uint32_t hop_seq;            /* TCP seq number identifying hop */
+    uint32_t ack;                /* TCP reply: acknowledgement number */
+    int      has_ack;            /* TCP reply: ACK flag set */
     char     src_addr[64];       /* responder's address */
 };
 
@@ -353,6 +362,10 @@ static struct tcp_parse_result parse_tcp_reply_v4(const uint8_t *pkt,
 
     if (!is_syn_ack && !is_rst) return res;  /* not a response we care about */
 
+    uint32_t ack;
+    memcpy(&ack, tcp + 8, 4);
+    res.ack      = ntohl(ack);
+    res.has_ack  = !!(flags & TCP_FLAG_ACK);
     res.is_rst   = is_rst;
     res.hop_seq  = 0;  /* Not encoded in seq for SYN-ACK; use job's cur_hop */
     res.valid    = 1;
@@ -431,6 +444,35 @@ static void tcp_resolve_hostname(int af, const char *addr_str,
 }
 
 /* ------------------------------------------------------------------ */
+/* Source address discovery                                             */
+/* ------------------------------------------------------------------ */
+
+/* Which local address would the kernel use to reach dst? A connected UDP
+ * socket does the route lookup without sending anything and needs no
+ * privileges. Returns 0 and fills *src, or -1 (src set to 0.0.0.0). */
+static int tcp_tr_learn_src4(const struct sockaddr_in *dst, uint16_t port,
+                             struct in_addr *src)
+{
+    src->s_addr = 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in d = *dst;
+    d.sin_family = AF_INET;
+    d.sin_port   = htons(port ? port : 9);
+    int rc = -1;
+    if (connect(fd, (struct sockaddr *)&d, sizeof(d)) == 0) {
+        struct sockaddr_in me;
+        socklen_t ml = sizeof(me);
+        if (getsockname(fd, (struct sockaddr *)&me, &ml) == 0 && me.sin_addr.s_addr != 0) {
+            *src = me.sin_addr;
+            rc = 0;
+        }
+    }
+    close(fd);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
 /* Job management                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -461,6 +503,7 @@ static void tcp_send_probes(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
             pkt_len = build_tcpv4_probe(buf, sizeof(buf),
                                          (uint8_t)job->cur_hop,
                                          (const struct sockaddr_in *)&job->dest_sa,
+                                         &job->src4,
                                          src_port,
                                          (uint16_t)job->tcp_port,
                                          (uint32_t)job->cur_hop);
@@ -639,6 +682,12 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     strncpy(tj->destination, job->destination, sizeof(tj->destination) - 1);
     tj->max_hops = job->max_hops > 0 ? job->max_hops : TCP_TR_DEFAULT_HOPS;
     tj->tcp_port = job->tcp_port > 0 ? job->tcp_port : TCP_TR_DEFAULT_PORT;
+    if (tj->max_hops > 255) tj->max_hops = 255;
+    if (tcp_tr_learn_src4((const struct sockaddr_in *)&tj->dest_sa,
+                          (uint16_t)tj->tcp_port, &tj->src4) != 0)
+        ps_warn("tcp_traceroute: could not learn source address toward %s; "
+                "SYN checksum will be wrong and the destination may not answer",
+                tj->dest_addr_str);
     tj->cur_hop  = 1;
     tj->active   = 1;
 
@@ -706,6 +755,12 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
             uint16_t expected_src_port = (uint16_t)(TCP_TR_BASE_SRC_PORT + tj->job_index);
             if (pr.job_src_port != expected_src_port) continue;
+
+            /* It must come from the destination and acknowledge the SYN we
+             * sent for the hop in flight (seq = cur_hop, so ack = cur_hop+1).
+             * Otherwise any RST/SYN-ACK to our port range marked us reached. */
+            if (strcmp(pr.src_addr, tj->dest_addr_str) != 0) continue;
+            if (!pr.has_ack || pr.ack != (uint32_t)tj->cur_hop + 1u) continue;
 
             uint64_t now = ps_platform_now_usec();
             int recorded = 0;
