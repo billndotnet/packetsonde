@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pwd.h>
 #include <stdbool.h>
 #include <unistd.h>
 #include <signal.h>
@@ -1060,26 +1061,6 @@ int main(int argc, char **argv)
     }
     ps_info("main: priv worker forked (fd=%d)", priv_fd);
 
-    /* --- Drop privileges ---
-     *
-     * `[agent] user = "current"` (or env PS_AGENT_USER=current) keeps
-     * the existing UID -- useful for self-tests and developer runs
-     * where the agent needs to read files owned by the invoking user.
-     * Production deployments leave this unset to drop to 'nobody'. */
-    const char *run_as = ps_config_get(&cfg, "agent", "user");
-    if (!run_as) run_as = getenv("PS_AGENT_USER");
-    if (!run_as || !*run_as) run_as = "nobody";
-    if (strcmp(run_as, "current") == 0) {
-        ps_info("main: keeping current uid (agent.user=current)");
-    } else if (ps_platform_drop_privs(run_as) < 0) {
-        ps_warn("main: could not drop privileges to '%s' (continuing)", run_as);
-    } else {
-        ps_info("main: privileges dropped to '%s'", run_as);
-    }
-
-    /* --- Init priv client --- */
-    ps_priv_client_init(&g_priv, priv_fd);
-
     /* --- Init IPC server --- */
     /* Socket path resolution order: [agent] socket config, then the
      * PS_AGENT_SOCKET env var, then a platform default. macOS has no /run
@@ -1104,12 +1085,63 @@ int main(int argc, char **argv)
 #endif
     }
 
-    if (ps_ipc_server_init(&g_ipc, sock_path, on_ipc_frame, NULL) < 0) {
+    /* Unix socket access policy (review C2). Default: owner-only (0600) plus
+     * a peer-uid check allowing root, the agent's own uid, and one client
+     * user. The client user is [agent] socket_user / PS_AGENT_SOCKET_USER
+     * (name or numeric uid), else SUDO_UID -- the desktop user who ran
+     * `sudo ./run-agent.sh`, i.e. the Netrunner user. socket_access="world"
+     * (PS_AGENT_SOCKET_ACCESS=world) restores the old insecure 0666 /
+     * no-check behaviour. The socket is created here, BEFORE the privilege
+     * drop below, so a root-started agent can chown it to that user and can
+     * always unlink a stale or squatted node in sticky /tmp. */
+    struct ps_ipc_unix_opts ipc_opts = { .world_access = 0, .client_uid = -1 };
+    {
+        const char *acc = ps_config_get(&cfg, "agent", "socket_access");
+        if (!acc || !*acc) acc = getenv("PS_AGENT_SOCKET_ACCESS");
+        if (acc && strcmp(acc, "world") == 0) ipc_opts.world_access = 1;
+
+        const char *su = ps_config_get(&cfg, "agent", "socket_user");
+        if (!su || !*su) su = getenv("PS_AGENT_SOCKET_USER");
+        if (!su || !*su) su = getenv("SUDO_UID");
+        if (su && *su) {
+            char *end = NULL;
+            long v = strtol(su, &end, 10);
+            if (end && *end == '\0' && v >= 0) {
+                ipc_opts.client_uid = v;
+            } else {
+                struct passwd *pw = getpwnam(su);
+                if (pw) ipc_opts.client_uid = (long)pw->pw_uid;
+                else ps_warn("main: socket_user '%s' unknown; ignoring", su);
+            }
+        }
+    }
+
+    if (ps_ipc_server_init_ex(&g_ipc, sock_path, on_ipc_frame, NULL, &ipc_opts) < 0) {
         ps_error("main: failed to init IPC server on '%s'", sock_path ? sock_path : "(disabled)");
         return EXIT_FAILURE;
     }
     if (sock_path) ps_info("main: IPC server listening on '%s'", sock_path);
     else           ps_info("main: Unix IPC socket disabled (TCP-only)");
+
+    /* --- Drop privileges ---
+     *
+     * `[agent] user = "current"` (or env PS_AGENT_USER=current) keeps
+     * the existing UID -- useful for self-tests and developer runs
+     * where the agent needs to read files owned by the invoking user.
+     * Production deployments leave this unset to drop to 'nobody'. */
+    const char *run_as = ps_config_get(&cfg, "agent", "user");
+    if (!run_as) run_as = getenv("PS_AGENT_USER");
+    if (!run_as || !*run_as) run_as = "nobody";
+    if (strcmp(run_as, "current") == 0) {
+        ps_info("main: keeping current uid (agent.user=current)");
+    } else if (ps_platform_drop_privs(run_as) < 0) {
+        ps_warn("main: could not drop privileges to '%s' (continuing)", run_as);
+    } else {
+        ps_info("main: privileges dropped to '%s'", run_as);
+    }
+
+    /* --- Init priv client --- */
+    ps_priv_client_init(&g_priv, priv_fd);
 
     /* --- Optional TCP listener for remote clients --- */
     if (!listen_addr) {

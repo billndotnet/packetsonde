@@ -13,6 +13,17 @@
 # Unix socket path for IPC (psctl connects here)
 # socket = /run/packetsonde/agent.sock
 
+# Unix socket access control. By default the socket is owner-only (0600) and
+# every connecting process's uid is checked (getpeereid / SO_PEERCRED). Allowed:
+# root, the agent's own uid, and socket_user. socket_user is a user name or
+# numeric uid; when unset and the agent was started with sudo, SUDO_UID (the
+# invoking desktop user, e.g. the one running Netrunner) is used. Env overrides:
+# PS_AGENT_SOCKET_USER, PS_AGENT_SOCKET_ACCESS.
+# socket_user = alice
+# socket_access = "world" restores the old behaviour (mode 0666, no uid check):
+# ANY local account can then run scans, start captures and disable modules.
+# socket_access = owner
+
 # Drop privileges to this user after startup
 # user = packetsonde
 

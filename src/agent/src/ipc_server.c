@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* struct ucred for SO_PEERCRED */
+#endif
 #include "ipc_server.h"
 #include "log.h"
 #include "agent_transport.h"   /* ps_at_* mTLS helpers (pulls in keystore.h + openssl) */
@@ -337,9 +340,58 @@ int ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte)
  * IPC server — AF_UNIX SOCK_STREAM
  * -------------------------------------------------------------------------*/
 
+int ps_ipc_peer_uid(int fd, uint32_t *uid_out)
+{
+#if defined(__linux__)
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 ||
+        len != sizeof(cred))
+        return -1;
+    *uid_out = (uint32_t)cred.uid;
+    return 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+      defined(__NetBSD__) || defined(__DragonFly__)
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(fd, &uid, &gid) < 0) return -1;
+    *uid_out = (uint32_t)uid;
+    return 0;
+#else
+    (void)fd; (void)uid_out;
+    return -1;   /* unknown platform: fail closed */
+#endif
+}
+
+int ps_ipc_server_uid_allowed(const struct ps_ipc_server *srv, uint32_t uid)
+{
+    if (!srv->peer_check) return 1;
+    for (int i = 0; i < srv->allowed_uid_count; i++)
+        if (srv->allowed_uids[i] == uid) return 1;
+    return 0;
+}
+
+static void ipc_allow_uid(struct ps_ipc_server *srv, uint32_t uid)
+{
+    for (int i = 0; i < srv->allowed_uid_count; i++)
+        if (srv->allowed_uids[i] == uid) return;
+    if (srv->allowed_uid_count < PS_IPC_MAX_ALLOWED_UIDS)
+        srv->allowed_uids[srv->allowed_uid_count++] = uid;
+}
+
 int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
                         ps_ipc_on_frame_fn on_frame, void *userdata)
 {
+    return ps_ipc_server_init_ex(srv, socket_path, on_frame, userdata, NULL);
+}
+
+int ps_ipc_server_init_ex(struct ps_ipc_server *srv, const char *socket_path,
+                           ps_ipc_on_frame_fn on_frame, void *userdata,
+                           const struct ps_ipc_unix_opts *opts)
+{
+    struct ps_ipc_unix_opts defaults = { .world_access = 0, .client_uid = -1 };
+    if (!opts) opts = &defaults;
+
     memset(srv, 0, sizeof(*srv));
     srv->listen_fd     = -1;
     srv->tcp_listen_fd = -1;
@@ -349,6 +401,13 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
 
     for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++)
         srv->clients[i].fd = -1;
+
+    /* Peer policy: root, ourselves, and the optional configured client. */
+    srv->peer_check = opts->world_access ? 0 : 1;
+    ipc_allow_uid(srv, 0);
+    ipc_allow_uid(srv, (uint32_t)geteuid());
+    if (opts->client_uid >= 0)
+        ipc_allow_uid(srv, (uint32_t)opts->client_uid);
 
     /* The Unix domain socket is optional. A TCP-only deployment (UE client over
      * mTLS TCP) passes a NULL/empty/"none" path to skip binding it entirely --
@@ -404,8 +463,14 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
     if (unlink(socket_path) == 0)
         ps_warn("ipc_server_init: removed stale socket '%s'", socket_path);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ps_error("ipc_server_init: bind() failed: %s", strerror(errno));
+    /* Create the node owner-only from the start: a umask during bind() means
+     * there is no window where another user could connect before chmod. */
+    mode_t old_umask = umask(0177);
+    int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int berr = errno;
+    umask(old_umask);
+    if (brc < 0) {
+        ps_error("ipc_server_init: bind() failed: %s", strerror(berr));
         close(fd);
         return -1;
     }
@@ -416,13 +481,32 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
         return -1;
     }
 
-    /* Make socket world-accessible so unprivileged UI processes can connect.
-     * The agent drops privs after creating the socket — the UI runs as the
-     * normal user and needs permission to connect. */
-    chmod(socket_path, 0666);
+    /* Access control. main() creates this socket BEFORE dropping privileges,
+     * so when started as root we can hand the node to the configured client
+     * user. Connecting to an AF_UNIX socket needs write permission on the
+     * node, so 0600 + owner = client is the filesystem gate; the peer-uid
+     * check in ipc_accept_client() is the authoritative gate. */
+    if (opts->world_access) {
+        chmod(socket_path, 0666);
+        ps_warn("ipc_server: socket_access=world -- %s is mode 0666 with NO peer "
+                "authentication; any local user can control this agent",
+                socket_path);
+    } else if (opts->client_uid >= 0 && (uid_t)opts->client_uid != geteuid()) {
+        if (geteuid() == 0 &&
+            chown(socket_path, (uid_t)opts->client_uid, (gid_t)-1) == 0) {
+            ps_info("ipc_server: socket owner uid %ld, mode 0600", opts->client_uid);
+        } else {
+            /* Not root (e.g. systemd User=): cannot chown. Open the node so the
+             * client can reach accept(); the uid check still rejects others. */
+            chmod(socket_path, 0666);
+            ps_info("ipc_server: cannot chown socket to uid %ld; node is 0666 and "
+                    "access is enforced by peer-uid check", opts->client_uid);
+        }
+    }
 
     srv->listen_fd = fd;
-    ps_info("ipc_server: listening on %s", socket_path);
+    ps_info("ipc_server: listening on %s (peer uid check %s)", socket_path,
+            srv->peer_check ? "on" : "OFF");
     return 0;
 }
 
@@ -580,6 +664,21 @@ static int ipc_accept_client(struct ps_ipc_server *srv)
     if (cfd < 0) {
         ps_error("ipc_server: accept() failed: %s", strerror(errno));
         return -1;
+    }
+
+    /* Peer authentication (fail closed if the kernel can't tell us). */
+    if (srv->peer_check) {
+        uint32_t uid = 0;
+        if (ps_ipc_peer_uid(cfd, &uid) != 0) {
+            ps_warn("ipc_server: cannot determine peer uid, rejecting connection");
+            close(cfd);
+            return -1;
+        }
+        if (!ps_ipc_server_uid_allowed(srv, uid)) {
+            ps_warn("ipc_server: rejecting Unix client uid %u (not authorized)", uid);
+            close(cfd);
+            return -1;
+        }
     }
 
     /* Non-blocking so a stuck client can't block the agent on a broadcast write

@@ -1,6 +1,12 @@
 #include "ps_test_assert.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include "ipc_server.h"
 
 static void test_encode_frame(void)
@@ -105,12 +111,138 @@ static void test_frame_reader_empty_first_payload(void)
     printf("  PASS: empty first payload is a valid empty string\n");
 }
 
+/* ---- Review C2: Unix socket owner-only mode + peer uid check ---- */
+
+static int g_frames_seen;
+static void count_frame(int fd, const char *ch, const char *pl, uint32_t n, void *ud)
+{
+    (void)fd; (void)ch; (void)pl; (void)n; (void)ud;
+    g_frames_seen++;
+}
+
+static void make_sock_path(char *dir, size_t dsz, char *path, size_t psz)
+{
+    snprintf(dir, dsz, "/tmp/psipcXXXXXX");
+    assert(mkdtemp(dir) != NULL);
+    snprintf(path, psz, "%s/a.sock", dir);
+}
+
+static int connect_unix(const char *path)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+    assert(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
+    return fd;
+}
+
+static void test_peer_uid_socketpair(void)
+{
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    uint32_t uid = 0xFFFFFFFFu;
+    assert(ps_ipc_peer_uid(sv[0], &uid) == 0);
+    assert(uid == (uint32_t)geteuid());
+    close(sv[0]); close(sv[1]);
+    printf("  PASS: peer uid of socketpair == euid\n");
+}
+
+static void test_owner_only_socket(void)
+{
+    char dir[64], path[128];
+    make_sock_path(dir, sizeof(dir), path, sizeof(path));
+
+    struct ps_ipc_server srv;
+    assert(ps_ipc_server_init(&srv, path, count_frame, NULL) == 0);
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+    assert(srv.peer_check == 1);
+    assert(ps_ipc_server_uid_allowed(&srv, 0));
+    assert(ps_ipc_server_uid_allowed(&srv, (uint32_t)geteuid()));
+    assert(!ps_ipc_server_uid_allowed(&srv, 54321));
+
+    /* Same-uid client: accepted, frames are delivered. */
+    g_frames_seen = 0;
+    int c = connect_unix(path);
+    uint8_t wire[64];
+    int wl = ps_ipc_encode_frame(wire, sizeof(wire), "query.stats", "", 0);
+    assert(write(c, wire, (size_t)wl) == wl);
+    for (int i = 0; i < 20 && g_frames_seen == 0; i++)
+        ps_ipc_server_poll(&srv, 50);
+    assert(g_frames_seen == 1);
+    assert(srv.client_count == 1);
+    close(c);
+    for (int i = 0; i < 5; i++) ps_ipc_server_poll(&srv, 20);
+
+    /* Simulate a different local user: we cannot change uid unprivileged, so
+     * remove our own uid from the policy instead. The connection must be
+     * closed at accept and no frame delivered. */
+    srv.allowed_uid_count = 0;
+    srv.allowed_uids[srv.allowed_uid_count++] = 54321;
+    g_frames_seen = 0;
+    c = connect_unix(path);
+    (void)!write(c, wire, (size_t)wl);
+    for (int i = 0; i < 10; i++) ps_ipc_server_poll(&srv, 20);
+    assert(g_frames_seen == 0);
+    assert(srv.client_count == 0);
+    char b;
+    struct pollfd p = { .fd = c, .events = POLLIN };
+    assert(poll(&p, 1, 500) == 1);
+    assert(read(c, &b, 1) <= 0);       /* EOF / reset: server closed us */
+    close(c);
+
+    ps_ipc_server_shutdown(&srv);
+    unlink(path); rmdir(dir);
+    printf("  PASS: owner-only socket (0600) and peer-uid rejection\n");
+}
+
+static void test_world_access_legacy(void)
+{
+    char dir[64], path[128];
+    make_sock_path(dir, sizeof(dir), path, sizeof(path));
+    struct ps_ipc_unix_opts o = { .world_access = 1, .client_uid = -1 };
+    struct ps_ipc_server srv;
+    assert(ps_ipc_server_init_ex(&srv, path, count_frame, NULL, &o) == 0);
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    assert((st.st_mode & 0777) == 0666);
+    assert(srv.peer_check == 0);
+    assert(ps_ipc_server_uid_allowed(&srv, 54321));
+    ps_ipc_server_shutdown(&srv);
+    unlink(path); rmdir(dir);
+    printf("  PASS: socket_access=world keeps legacy 0666/no check\n");
+}
+
+static void test_client_uid_non_root(void)
+{
+    if (geteuid() == 0) { printf("  SKIP: client_uid non-root path (running as root)\n"); return; }
+    char dir[64], path[128];
+    make_sock_path(dir, sizeof(dir), path, sizeof(path));
+    struct ps_ipc_unix_opts o = { .world_access = 0, .client_uid = 54321 };
+    struct ps_ipc_server srv;
+    assert(ps_ipc_server_init_ex(&srv, path, count_frame, NULL, &o) == 0);
+    assert(srv.peer_check == 1);
+    assert(ps_ipc_server_uid_allowed(&srv, 54321));
+    assert(!ps_ipc_server_uid_allowed(&srv, 54322));
+    ps_ipc_server_shutdown(&srv);
+    unlink(path); rmdir(dir);
+    printf("  PASS: configured client uid is allowed, others are not\n");
+}
+
 int main(void)
 {
     printf("test_ipc_framing:\n");
     test_encode_frame();
     test_frame_reader();
     test_frame_reader_empty_first_payload();
+    test_peer_uid_socketpair();
+    test_owner_only_socket();
+    test_world_access_legacy();
+    test_client_uid_non_root();
     printf("All tests passed.\n");
     return 0;
 }
