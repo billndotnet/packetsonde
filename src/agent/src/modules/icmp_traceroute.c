@@ -939,22 +939,22 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
                  pr.is_time_exceeded ? "time_exceeded" : "echo_reply",
                  pr.seq, pr.id, pr.src_addr);
     } else {
-        pr = parse_icmpv6_response(pkt, len);
-        /* For IPv6, extract source from IPv6 header if present */
-        if (pr.valid && strcmp(pr.src_addr, "unknown") == 0 && len >= 16) {
-            /*
-             * The priv worker delivers raw IPv6 packets which include
-             * the IPv6 header. Extract source from bytes 8..23.
-             * For ICMPv6 sockets on some platforms the IPv6 header is
-             * stripped; in that case we don't have the source here and
-             * will log "unknown".
-             */
-            if (len >= 40 && (pkt[0] >> 4) == 6) {
-                struct in6_addr src6;
-                memcpy(&src6, pkt + 8, 16);
-                inet_ntop(AF_INET6, &src6, pr.src_addr, sizeof(pr.src_addr));
-            }
+        /* The priv worker prefixes v6 raw responses with a synthetic IPv6
+         * header carrying the sender (raw v6 sockets deliver none): take the
+         * hop address from it and parse the ICMPv6 message after it. */
+        char v6src[64] = "";
+        const uint8_t *icmp6 = pkt;
+        uint32_t icmp6_len = len;
+        if (len >= 40 + 8 && (pkt[0] >> 4) == 6) {
+            struct in6_addr src6;
+            memcpy(&src6, pkt + 8, 16);
+            inet_ntop(AF_INET6, &src6, v6src, sizeof(v6src));
+            icmp6 = pkt + 40;
+            icmp6_len = len - 40;
         }
+        pr = parse_icmpv6_response(icmp6, icmp6_len);
+        if (pr.valid && v6src[0] != '\0')
+            snprintf(pr.src_addr, sizeof(pr.src_addr), "%s", v6src);
     }
 
     if (!pr.valid) return;

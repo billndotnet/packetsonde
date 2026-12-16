@@ -421,6 +421,38 @@ static void test_unreachable_ends_udp_trace(void)
     udp_tr_shutdown(&ctx);
 }
 
+#include "priv_protocol.h"
+/* Review H9: v6 UDP trace hop address from the worker's synthetic header. */
+static void test_ipv6_hop_address_udp(void)
+{
+    printf("test_ipv6_hop_address_udp:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("U6", "2001:db8::77");
+    r.af = 6;
+    CHECK(udp_tr_on_job(&ctx, &r) == 0, "udp v6: job starts");
+    struct udp_trace_job *j = ujob(st, "U6");
+
+    uint8_t icmp[8 + 40 + 8];
+    memset(icmp, 0, sizeof(icmp));
+    icmp[0] = ICMPV6_TYPE_TIME_EXCEEDED;
+    uint8_t *in6 = icmp + 8;
+    in6[0] = 0x60; in6[6] = IPPROTO_UDP;
+    struct in6_addr t6; inet_pton(AF_INET6, "2001:db8::77", &t6); memcpy(in6 + 24, &t6, 16);
+    uint16_t sp = htons(j->src_port), dp = htons(UDP_TR_BASE_DST_PORT + 1);
+    memcpy(in6 + 40, &sp, 2); memcpy(in6 + 42, &dp, 2);
+
+    uint8_t pkt[160];
+    struct in6_addr f6; inet_pton(AF_INET6, "2001:db8::1", &f6);
+    ps_priv_build_v6_synth_hdr(pkt, &f6, 58, sizeof(icmp));
+    memcpy(pkt + PS_PRIV_V6_SYNTH_HDR_LEN, icmp, sizeof(icmp));
+    udp_tr_on_response(&ctx, pkt, PS_PRIV_V6_SYNTH_HDR_LEN + sizeof(icmp), 0, st->recv_sock6);
+    CHECK(j->cur_hop == 2, "udp v6: hop 1 accepted");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"2001:db8::1\"") == 1, "udp v6: hop address published");
+    udp_tr_shutdown(&ctx);
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
@@ -436,6 +468,7 @@ int main(void)
     test_wrong_icmp_type_rejected();
     test_concurrent_jobs_demux();
     test_unreachable_ends_udp_trace();
+    test_ipv6_hop_address_udp();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

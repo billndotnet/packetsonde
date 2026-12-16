@@ -44,6 +44,8 @@ static struct pcap_slot g_pcap[PS_MAX_PCAP_HANDLES];
 struct raw_slot {
     int fd;
     int active;
+    int af;      /* AF_INET / AF_INET6: v6 responses get a synthetic header */
+    int proto;
 };
 static struct raw_slot g_raw[PS_MAX_RAW_HANDLES];
 
@@ -348,10 +350,22 @@ static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_le
         if (setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &one, sizeof(one)) < 0) {
             ps_warn("priv_worker: IPV6_RECVHOPLIMIT failed: %s", strerror(errno));
         }
+#ifdef IPV6_CHECKSUM
+        /* IPv6 forbids a zero UDP checksum (RFC 8200) and our UDP probes are
+         * built without knowing the source address, so ask the kernel to
+         * compute the checksum at offset 6 of the UDP header (review H9). */
+        if (proto == IPPROTO_UDP) {
+            int off = 6;
+            if (setsockopt(fd, IPPROTO_IPV6, IPV6_CHECKSUM, &off, sizeof(off)) < 0)
+                ps_warn("priv_worker: IPV6_CHECKSUM failed: %s", strerror(errno));
+        }
+#endif
     }
 
     g_raw[slot].fd     = fd;
     g_raw[slot].active = 1;
+    g_raw[slot].af     = domain;
+    g_raw[slot].proto  = proto;
 
     ps_info("priv_worker: created raw socket handle %d (af=%d proto=%d)", slot, af, proto);
     send_response(PS_OP_CREATE_RAW_SOCKET, PS_STATUS_OK, (uint16_t)slot, NULL, 0);
@@ -593,7 +607,26 @@ static int run_loop(void)
 
             if (raw_idx < nfds && (fds[raw_idx].revents & POLLIN)) {
                 uint8_t recv_buf[65536];
-                ssize_t n = recv(g_raw[i].fd, recv_buf, sizeof(recv_buf), 0);
+                ssize_t n;
+                if (g_raw[i].af == AF_INET6) {
+                    /* No IPv6 header is delivered on v6 raw sockets: take the
+                     * sender from recvfrom and prefix a synthetic header so
+                     * modules can report the hop address (review H9). */
+                    struct sockaddr_in6 from;
+                    socklen_t fl = sizeof(from);
+                    memset(&from, 0, sizeof(from));
+                    n = recvfrom(g_raw[i].fd, recv_buf + PS_PRIV_V6_SYNTH_HDR_LEN,
+                                 sizeof(recv_buf) - PS_PRIV_V6_SYNTH_HDR_LEN, 0,
+                                 (struct sockaddr *)&from, &fl);
+                    if (n > 0) {
+                        ps_priv_build_v6_synth_hdr(recv_buf, &from.sin6_addr,
+                                                   (uint8_t)g_raw[i].proto,
+                                                   (uint16_t)n);
+                        n += PS_PRIV_V6_SYNTH_HDR_LEN;
+                    }
+                } else {
+                    n = recv(g_raw[i].fd, recv_buf, sizeof(recv_buf), 0);
+                }
                 if (n > 0) {
                     uint64_t ts_usec = 0; /* No timestamp for raw sockets */
                     size_t out_n = ps_priv_encode_response(

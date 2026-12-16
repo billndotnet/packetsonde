@@ -426,6 +426,70 @@ static void test_unreachable_ends_trace(void)
     tr_shutdown(&ctx);
 }
 
+/* Review H9: v6 hops must carry the responder address. The worker prefixes
+ * each v6 raw response with a synthetic IPv6 header (priv_protocol.h); feed
+ * exactly that shape through tr_on_response. */
+#include "priv_protocol.h"
+static uint32_t make_v6_reply(uint8_t *out, const char *from, const char *target,
+                              uint8_t type, uint16_t id, uint16_t seq)
+{
+    uint8_t icmp[8 + 40 + 8];
+    uint32_t ilen;
+    memset(icmp, 0, sizeof(icmp));
+    icmp[0] = type;
+    if (type == ICMPV6_TYPE_ECHO_REPLY) {
+        uint16_t idn = htons(id), sn = htons(seq);
+        memcpy(icmp + 4, &idn, 2); memcpy(icmp + 6, &sn, 2);
+        ilen = 8;
+    } else {
+        uint8_t *in6 = icmp + 8;
+        in6[0] = 0x60; in6[6] = 58;
+        struct in6_addr t6; inet_pton(AF_INET6, target, &t6); memcpy(in6 + 24, &t6, 16);
+        uint8_t *ie = in6 + 40;
+        ie[0] = ICMPV6_TYPE_ECHO_REQUEST;
+        uint16_t idn = htons(id), sn = htons(seq);
+        memcpy(ie + 4, &idn, 2); memcpy(ie + 6, &sn, 2);
+        ilen = sizeof(icmp);
+    }
+    struct in6_addr f6; inet_pton(AF_INET6, from, &f6);
+    ps_priv_build_v6_synth_hdr(out, &f6, 58, (uint16_t)ilen);
+    memcpy(out + PS_PRIV_V6_SYNTH_HDR_LEN, icmp, ilen);
+    return PS_PRIV_V6_SYNTH_HDR_LEN + ilen;
+}
+
+static void test_ipv6_hop_address(void)
+{
+    printf("test_ipv6_hop_address:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("V6", "2001:db8::50", "icmp6");
+    r.af = 6;
+    CHECK(tr_on_job(&ctx, &r) == 0, "v6: job starts");
+    struct trace_job *j = job_by_id(st, "V6");
+    CHECK(j && j->af == AF_INET6, "v6: job is IPv6");
+    uint16_t id = j->probe_id;
+
+    uint8_t pkt[128];
+    uint32_t n = make_v6_reply(pkt, "2001:db8::1", "2001:db8::50", ICMPV6_TYPE_TIME_EXCEEDED, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock6);
+    CHECK(j->win[0].replied && strcmp(j->win[0].addr, "2001:db8::1") == 0, "v6: hop 1 address from synthetic header");
+
+    /* Echo reply from someone other than the destination is rejected now
+     * that the source is known. */
+    n = make_v6_reply(pkt, "2001:db8::bad", "", ICMPV6_TYPE_ECHO_REPLY, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock6);
+    CHECK(!j->win[1].replied, "v6: echo reply from non-destination ignored");
+
+    n = make_v6_reply(pkt, "2001:db8::50", "", ICMPV6_TYPE_ECHO_REPLY, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock6);
+    CHECK(job_by_id(st, "V6") == NULL, "v6: destination echo reply completes job");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"2001:db8::1\"") == 1, "v6: hop 1 published with address");
+    CHECK(count_pub("traceroute.hop", "unknown") == 0, "v6: no 'unknown' addresses");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "v6: reached");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -437,6 +501,7 @@ int main(void)
     test_truncated_packets();
     test_paris_same_destination_concurrent();
     test_unreachable_ends_trace();
+    test_ipv6_hop_address();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
