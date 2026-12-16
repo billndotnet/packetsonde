@@ -718,11 +718,29 @@ static void ipc_drop_client(struct ps_ipc_server *srv, int slot)
         close(srv->clients[slot].fd);
     }
     srv->clients[slot].fd = -1;
+    srv->clients[slot].dead = 0;
     srv->client_count--;
+}
+
+/* Called from write paths that can run inside an on_frame callback
+ * (broadcast / send_to). Freeing the client here would free the very
+ * reader payload the callback is still parsing (review H1), so only mark
+ * it; ps_ipc_server_poll() reaps it on its next call. */
+static void ipc_mark_dead(struct ps_ipc_server *srv, int slot)
+{
+    if (srv->clients[slot].fd >= 0 && !srv->clients[slot].dead) {
+        ps_info("ipc_server: client write failed (slot %d), dropping at next poll", slot);
+        srv->clients[slot].dead = 1;
+    }
 }
 
 int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
 {
+    /* Reap clients whose writes failed since the last poll. */
+    for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++)
+        if (srv->clients[i].fd >= 0 && srv->clients[i].dead)
+            ipc_drop_client(srv, i);
+
     /* Build pollfd array: listen fds first, then active clients */
     struct pollfd fds[PS_IPC_MAX_CLIENTS + 2]; /* +2 for unix + tcp listeners */
     int slot_map[PS_IPC_MAX_CLIENTS];
@@ -831,7 +849,7 @@ int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
         int slot    = slot_map[j];
         struct ps_ipc_client *c = &srv->clients[slot];
 
-        if (c->fd < 0) continue;  /* dropped earlier this pass */
+        if (c->fd < 0 || c->dead) continue;  /* dropped / failed earlier this pass */
 
         short re = fds[pfd_idx].revents;
         if (re & (POLLHUP | POLLERR)) {
@@ -871,6 +889,9 @@ int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
                                       c->reader.payload, c->reader.payload_len,
                                       srv->userdata);
                     }
+                    /* The handler's writes may have failed this client:
+                     * stop feeding it (it is reaped at the next poll). */
+                    if (c->dead) { dropped = 1; break; }
                 } else if (fr < 0) {
                     ps_warn("ipc_server: frame error on slot %d, dropping client", slot);
                     ipc_drop_client(srv, slot);
@@ -906,10 +927,10 @@ int ps_ipc_server_broadcast(struct ps_ipc_server *srv,
 
     int sent = 0;
     for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++) {
-        if (srv->clients[i].fd < 0) continue;
+        if (srv->clients[i].fd < 0 || srv->clients[i].dead) continue;
         if (ipc_client_write_all(&srv->clients[i], buf, (size_t)frame_len) != 0) {
             ps_warn("ipc_server_broadcast: write to slot %d failed", i);
-            ipc_drop_client(srv, i);
+            ipc_mark_dead(srv, i);
         } else {
             sent++;
         }
@@ -943,8 +964,11 @@ int ps_ipc_server_send_to(struct ps_ipc_server *srv, int client_fd,
      * back to a plaintext write if it has already been dropped. */
     struct ps_ipc_client *c = ipc_find_by_fd(srv, client_fd);
     int rc;
-    if (c) {
+    if (c && c->dead) {
+        rc = -1;
+    } else if (c) {
         rc = ipc_client_write_all(c, buf, (size_t)frame_len);
+        if (rc != 0) ipc_mark_dead(srv, (int)(c - srv->clients));
     } else {
         struct ps_ipc_client tmp = { .fd = client_fd, .ssl = NULL };
         rc = ipc_client_write_all(&tmp, buf, (size_t)frame_len);

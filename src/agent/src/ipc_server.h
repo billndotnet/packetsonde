@@ -39,6 +39,9 @@ int  ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte);
 
 struct ps_ipc_client {
     int fd;
+    int dead;    /* write failed during a broadcast/send: reaped (closed and
+                  * freed) at the start of the next poll, never mid-callback,
+                  * so the frame payload a handler is using stays valid. */
     struct ps_frame_reader reader;
     void *ssl;   /* SSL* when this client arrived over the mTLS TCP listener;
                   * NULL for plaintext (Unix socket or non-TLS TCP). Opaque

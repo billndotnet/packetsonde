@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -233,6 +234,61 @@ static void test_client_uid_non_root(void)
     printf("  PASS: configured client uid is allowed, others are not\n");
 }
 
+
+/* ---- Review H1: a client dropped by a failed write inside a handler must
+ * not have its payload freed while the handler is still using it. ---- */
+static struct ps_ipc_server *g_h1_srv;
+static int g_h1_ok, g_h1_calls;
+static void h1_frame(int fd, const char *ch, const char *pl, uint32_t n, void *ud)
+{
+    (void)fd; (void)ch; (void)ud;
+    g_h1_calls++;
+    char before[64];
+    snprintf(before, sizeof(before), "%.*s", (int)n, pl);
+    /* The client never reads, so a large broadcast cannot drain and the
+     * bounded write wait gives up and drops it -- like probe.result being
+     * published mid-loop in main.c's probe.request handler. */
+    static char big[1024 * 1024];
+    memset(big, 'x', sizeof(big));
+    ps_ipc_server_broadcast(g_h1_srv, "probe.result", big, (uint32_t)sizeof(big));
+    /* The handler keeps parsing its payload afterwards. */
+    g_h1_ok = (strcmp(pl, before) == 0 && strcmp(pl, "{\"ports\":[1,2,3]}") == 0);
+}
+
+static void test_drop_during_callback_keeps_payload(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    char dir[64], path[128];
+    make_sock_path(dir, sizeof(dir), path, sizeof(path));
+    struct ps_ipc_server srv;
+    assert(ps_ipc_server_init(&srv, path, h1_frame, NULL) == 0);
+    g_h1_srv = &srv;
+
+    int c = connect_unix(path);
+    for (int i = 0; i < 5 && srv.client_count == 0; i++) ps_ipc_server_poll(&srv, 20);
+    assert(srv.client_count == 1);
+
+    /* Two frames in one write; the client then stops reading. */
+    const char *pl = "{\"ports\":[1,2,3]}";
+    uint8_t wire[256];
+    int a = ps_ipc_encode_frame(wire, sizeof(wire), "probe.request", pl, (uint32_t)strlen(pl));
+    int b = ps_ipc_encode_frame(wire + a, sizeof(wire) - (size_t)a, "probe.request", pl, (uint32_t)strlen(pl));
+    assert(write(c, wire, (size_t)(a + b)) == a + b);
+
+    g_h1_calls = 0; g_h1_ok = 0;
+    ps_ipc_server_poll(&srv, 100);
+    assert(g_h1_calls == 1);        /* stopped feeding the dead client's 2nd frame */
+    assert(g_h1_ok);                /* payload intact after the failed broadcast */
+    assert(srv.clients[0].dead == 1 || srv.client_count == 0);
+    ps_ipc_server_poll(&srv, 10);   /* reaped on the next poll */
+    assert(srv.client_count == 0);
+    close(c);
+
+    ps_ipc_server_shutdown(&srv);
+    unlink(path); rmdir(dir);
+    printf("  PASS: client dropped mid-callback keeps payload; reaped next poll\n");
+}
+
 int main(void)
 {
     printf("test_ipc_framing:\n");
@@ -243,6 +299,7 @@ int main(void)
     test_owner_only_socket();
     test_world_access_legacy();
     test_client_uid_non_root();
+    test_drop_during_callback_keeps_payload();
     printf("All tests passed.\n");
     return 0;
 }
