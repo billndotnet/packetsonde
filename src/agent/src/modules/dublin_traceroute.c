@@ -34,6 +34,7 @@
 
 #include "packetsonde/module_api.h"
 #include "json.h"
+#include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
 
@@ -274,20 +275,10 @@ static struct dublin_parse_result parse_dublin_icmpv4(const uint8_t *pkt,
 /* ------------------------------------------------------------------ */
 
 static void dublin_resolve_hostname(const char *addr_str,
-                                     char *hostname_out, size_t hostname_len)
+                         char *hostname_out, size_t hostname_len)
 {
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    inet_pton(AF_INET, addr_str, &sin.sin_addr);
-
-    int rc = getnameinfo((struct sockaddr *)&sin, sizeof(sin),
-                         hostname_out, (socklen_t)hostname_len,
-                         NULL, 0, NI_NAMEREQD);
-    if (rc != 0) {
-        strncpy(hostname_out, addr_str, hostname_len - 1);
-        hostname_out[hostname_len - 1] = '\0';
-    }
+    /* Non-blocking: cached PTR name or the numeric address (review H4). */
+    ps_rdns_lookup(AF_INET, addr_str, hostname_out, hostname_len);
 }
 
 /* ------------------------------------------------------------------ */

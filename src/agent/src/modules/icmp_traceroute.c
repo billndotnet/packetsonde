@@ -28,6 +28,7 @@
 
 #include "packetsonde/module_api.h"
 #include "json.h"
+#include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
 
@@ -557,32 +558,10 @@ static void publish_complete(ps_module_ctx_t *ctx, const struct trace_job *job,
 /* ------------------------------------------------------------------ */
 
 static void resolve_hostname(int af, const char *addr_str,
-                             char *hostname_out, size_t hostname_len)
+                         char *hostname_out, size_t hostname_len)
 {
-    struct sockaddr_storage ss;
-    socklen_t ss_len;
-    memset(&ss, 0, sizeof(ss));
-
-    if (af == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-        sin->sin_family = AF_INET;
-        inet_pton(AF_INET, addr_str, &sin->sin_addr);
-        ss_len = sizeof(struct sockaddr_in);
-    } else {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-        sin6->sin6_family = AF_INET6;
-        inet_pton(AF_INET6, addr_str, &sin6->sin6_addr);
-        ss_len = sizeof(struct sockaddr_in6);
-    }
-
-    int rc = getnameinfo((struct sockaddr *)&ss, ss_len,
-                         hostname_out, (socklen_t)hostname_len,
-                         NULL, 0, NI_NAMEREQD);
-    if (rc != 0) {
-        /* Fall back to numeric */
-        strncpy(hostname_out, addr_str, hostname_len - 1);
-        hostname_out[hostname_len - 1] = '\0';
-    }
+    /* Non-blocking: cached PTR name or the numeric address (review H4). */
+    ps_rdns_lookup(af, addr_str, hostname_out, hostname_len);
 }
 
 /* ------------------------------------------------------------------ */

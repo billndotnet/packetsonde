@@ -355,6 +355,9 @@ static void ps_sweep_drain(void)
     }
 }
 
+/* Max priv-worker messages dispatched per event-loop iteration. */
+#define PS_MAIN_PRIV_DRAIN_MAX 512
+
 /* ------------------------------------------------------------------ */
 /* IPC frame handler                                                    */
 /* ------------------------------------------------------------------ */
@@ -1339,14 +1342,25 @@ int main(int argc, char **argv)
         }
 #endif
 
-        /* Receive from priv worker */
-        struct ps_priv_msg hdr;
-        int n = ps_priv_client_recv(&g_priv, &hdr, priv_payload, sizeof(priv_payload));
-        if (n < 0) {
+        /* Receive from priv worker. Drain everything already queued (bounded)
+         * BEFORE ticking: reading one message per ~1 ms iteration capped
+         * throughput at ~1000 msg/s, and a tick that ran while replies were
+         * still sitting in the pipe timed windows out as silent (review H4/H5). */
+        int drained = 0;
+        int priv_dead = 0;
+        while (drained < PS_MAIN_PRIV_DRAIN_MAX) {
+            struct ps_priv_msg hdr;
+            int n = ps_priv_client_recv(&g_priv, &hdr, priv_payload, sizeof(priv_payload));
+            if (n < 0) { priv_dead = 1; break; }
+            if (n == 0) break;
+            dispatch_priv_msg(&hdr, priv_payload);
+            drained++;
+        }
+        if (priv_dead) {
             /* Not a clean shutdown: exit non-zero so the service manager
-             * restarts us (Restart=on-failure). */
-            /* A stop signal (SIGTERM reaches the worker and us together)
-             * is a clean shutdown even if the worker's EOF is read first. */
+             * restarts us (Restart=on-failure). A stop signal (SIGTERM reaches
+             * the worker and us together) is a clean shutdown even if the
+             * worker's EOF is read first. */
             if (g_running) {
                 ps_error("main: priv worker disconnected");
                 exit_status = EXIT_FAILURE;
@@ -1354,15 +1368,13 @@ int main(int argc, char **argv)
             g_running = 0;
             break;
         }
-        if (n > 0) {
-            dispatch_priv_msg(&hdr, priv_payload);
-        }
 
         /* Tick all modules */
         ps_module_registry_tick_all(&g_registry, ps_platform_now_usec());
 
-        /* Brief sleep to prevent busy-wait */
-        usleep(1000);
+        /* Brief sleep to prevent busy-wait -- skipped while there is backlog. */
+        if (drained < PS_MAIN_PRIV_DRAIN_MAX)
+            usleep(1000);
     }
 
     ps_info("main: shutting down");
