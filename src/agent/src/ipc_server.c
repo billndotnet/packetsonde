@@ -527,7 +527,15 @@ int ps_ipc_server_add_tcp(struct ps_ipc_server *srv,
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     if (bind_addr && bind_addr[0] != '\0') {
-        inet_pton(AF_INET, bind_addr, &addr.sin_addr);
+        /* An interface name, hostname or IPv6 literal used to leave sin_addr
+         * zeroed, i.e. silently bind INADDR_ANY on every interface while the
+         * log echoed the operator's string (review H13). Refuse instead. */
+        if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1) {
+            ps_error("ipc_server_add_tcp: bind address '%s' is not an IPv4 literal; "
+                     "refusing to fall back to 0.0.0.0", bind_addr);
+            close(fd);
+            return -1;
+        }
     } else {
         addr.sin_addr.s_addr = INADDR_ANY;
     }

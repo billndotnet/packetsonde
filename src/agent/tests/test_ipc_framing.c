@@ -289,6 +289,21 @@ static void test_drop_during_callback_keeps_payload(void)
     printf("  PASS: client dropped mid-callback keeps payload; reaped next poll\n");
 }
 
+
+/* Review H13: unparseable TCP bind address must not become 0.0.0.0. */
+static void test_tcp_bind_addr_validation(void)
+{
+    struct ps_ipc_server srv;
+    assert(ps_ipc_server_init(&srv, NULL, count_frame, NULL) == 0);
+    assert(ps_ipc_server_add_tcp(&srv, "tailscale0", 0) == -1);
+    assert(ps_ipc_server_add_tcp(&srv, "fd7a::1", 0) == -1);
+    assert(srv.tcp_listen_fd == -1);
+    assert(ps_ipc_server_add_tcp(&srv, "127.0.0.1", 0) == 0);   /* ephemeral port */
+    assert(srv.tcp_listen_fd >= 0);
+    ps_ipc_server_shutdown(&srv);
+    printf("  PASS: non-IPv4 TCP bind address refused (no 0.0.0.0 fallback)\n");
+}
+
 int main(void)
 {
     printf("test_ipc_framing:\n");
@@ -300,6 +315,7 @@ int main(void)
     test_world_access_legacy();
     test_client_uid_non_root();
     test_drop_during_callback_keeps_payload();
+    test_tcp_bind_addr_validation();
     printf("All tests passed.\n");
     return 0;
 }
