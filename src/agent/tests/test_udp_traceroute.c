@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -269,6 +270,157 @@ static void test_wrong_icmp_type_rejected(void)
           "wrong_icmp_type: Echo Reply is not a valid UDP trace response");
 }
 
+
+/* ------------------------------------------------------------------ */
+/* State-machine tests with a fake module context                      */
+/* ------------------------------------------------------------------ */
+
+#define FAKE_MAX_PUB 128
+static struct { char channel[64]; char json[1024]; } g_pub[FAKE_MAX_PUB];
+static int g_pub_n, g_next_handle;
+static uint16_t g_sent_src_port[16];
+static int g_sent_n;
+
+static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return g_next_handle++; }
+static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
+                         const uint8_t *pkt, uint32_t len)
+{
+    (void)c; (void)h; (void)ttl; (void)d;
+    if (len >= 22 && g_sent_n < 16) {
+        uint16_t sp; memcpy(&sp, pkt + 20, 2);
+        g_sent_src_port[g_sent_n++] = ntohs(sp);
+    }
+    return 0;
+}
+static int fake_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
+{
+    (void)c;
+    if (g_pub_n < FAKE_MAX_PUB) {
+        snprintf(g_pub[g_pub_n].channel, sizeof(g_pub[0].channel), "%s", ch);
+        size_t k = n < sizeof(g_pub[0].json) - 1 ? n : sizeof(g_pub[0].json) - 1;
+        memcpy(g_pub[g_pub_n].json, json, k); g_pub[g_pub_n].json[k] = '\0';
+        g_pub_n++;
+    }
+    return 1;
+}
+static void fake_ctx_init(ps_module_ctx_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->create_raw_socket = fake_create_raw;
+    c->send_raw = fake_send_raw;
+    c->publish  = fake_publish;
+    g_pub_n = g_next_handle = g_sent_n = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+}
+static int count_pub(const char *ch, const char *needle)
+{
+    int n = 0;
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].channel, ch) == 0 && (!needle || strstr(g_pub[i].json, needle))) n++;
+    return n;
+}
+static struct udp_trace_job *ujob(struct udp_tr_state *st, const char *id)
+{
+    for (int i = 0; i < UDP_TR_MAX_JOBS; i++)
+        if (st->jobs[i].active && strcmp(st->jobs[i].job_id, id) == 0) return &st->jobs[i];
+    return NULL;
+}
+static uint32_t make_reply_v4(uint8_t *pkt, const char *router, const char *target,
+                              uint8_t type, uint8_t code, uint16_t sport, uint16_t dport)
+{
+    memset(pkt, 0, 56);
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a;
+    inet_pton(AF_INET, router, &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = type; pkt[21] = code;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_UDP;
+    inet_pton(AF_INET, target, &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(sport), dp = htons(dport);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2);
+    return 56;
+}
+static struct ps_job ujobreq(const char *id, const char *dst)
+{
+    struct ps_job j; memset(&j, 0, sizeof(j));
+    snprintf(j.job_id, sizeof(j.job_id), "%s", id);
+    snprintf(j.destination, sizeof(j.destination), "%s", dst);
+    snprintf(j.method, sizeof(j.method), "udp");
+    j.max_hops = 40; j.af = 4;
+    return j;
+}
+
+/* Review H7: two concurrent UDP jobs at the same hop each get their own reply. */
+static void test_concurrent_jobs_demux(void)
+{
+    printf("test_concurrent_jobs_demux:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job ra = ujobreq("A", "192.0.2.10"), rb = ujobreq("B", "198.51.100.20");
+    CHECK(udp_tr_on_job(&ctx, &ra) == 0 && udp_tr_on_job(&ctx, &rb) == 0, "udp demux: both start");
+    struct udp_trace_job *a = ujob(st, "A"), *b = ujob(st, "B");
+    CHECK(a->src_port != b->src_port, "udp demux: distinct source ports");
+    CHECK(g_sent_n >= 6 && g_sent_src_port[0] == a->src_port && g_sent_src_port[3] == b->src_port,
+          "udp demux: probes carry the per-job source port");
+
+    /* B's hop-1 reply arrives first: it must go to B, not to A (lower slot). */
+    uint8_t pkt[64];
+    uint32_t n = make_reply_v4(pkt, "10.9.9.9", "198.51.100.20", ICMP_TYPE_TIME_EXCEEDED, 0,
+                               b->src_port, UDP_TR_BASE_DST_PORT + 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(a->cur_hop == 1, "udp demux: A not advanced by B's reply");
+    CHECK(b->cur_hop == 2, "udp demux: B advanced by its reply");
+    CHECK(count_pub("traceroute.hop", "\"job_id\":\"B\"") == 1 &&
+          count_pub("traceroute.hop", "\"job_id\":\"A\"") == 0, "udp demux: hop published under B");
+
+    /* Right port but wrong quoted destination: ignored. */
+    n = make_reply_v4(pkt, "10.9.9.8", "203.0.113.1", ICMP_TYPE_TIME_EXCEEDED, 0,
+                      a->src_port, UDP_TR_BASE_DST_PORT + 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(a->cur_hop == 1, "udp demux: foreign destination ignored");
+
+    /* Hops beyond 30 are accepted when max_hops allows (was hard-capped at 30). */
+    a->cur_hop = 35;
+    n = make_reply_v4(pkt, "10.9.9.7", "192.0.2.10", ICMP_TYPE_TIME_EXCEEDED, 0,
+                      a->src_port, UDP_TR_BASE_DST_PORT + 35);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(a->cur_hop == 36, "udp demux: hop 35 accepted with max_hops=40");
+    udp_tr_shutdown(&ctx);
+}
+
+/* Review H12: admin-prohibited ends the UDP trace at that hop. */
+static void test_unreachable_ends_udp_trace(void)
+{
+    printf("test_unreachable_ends_udp_trace:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("U", "192.0.2.77");
+    udp_tr_on_job(&ctx, &r);
+    struct udp_trace_job *j = ujob(st, "U");
+    uint8_t pkt[64];
+    uint32_t n = make_reply_v4(pkt, "10.1.1.1", "192.0.2.77", ICMP_TYPE_DEST_UNREACHABLE, 13,
+                               j->src_port, UDP_TR_BASE_DST_PORT + 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(ujob(st, "U") == NULL, "udp unreach: job finished");
+    CHECK(count_pub("traceroute.hop", "\"reply_kind\":\"unreachable\"") == 1, "udp unreach: reply_kind");
+    CHECK(count_pub("traceroute.hop", "\"icmp_type\":3,\"icmp_code\":13") == 1, "udp unreach: type/code");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"unreachable\"") == 1, "udp unreach: reason");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":false") == 1, "udp unreach: not reached");
+
+    /* Port unreachable from the destination still means reached. */
+    fake_ctx_init(&ctx); udp_tr_init(&ctx); st = ctx.userdata;
+    udp_tr_on_job(&ctx, &r);
+    j = ujob(st, "U");
+    n = make_reply_v4(pkt, "192.0.2.77", "192.0.2.77", ICMP_TYPE_DEST_UNREACHABLE, 3,
+                      j->src_port, UDP_TR_BASE_DST_PORT + 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "udp port-unreach: reached");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"reached\"") == 1, "udp port-unreach: reason=reached");
+    udp_tr_shutdown(&ctx);
+}
+
 /* ------------------------------------------------------------------ */
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
@@ -282,6 +434,8 @@ int main(void)
     test_non_udp_embedded_rejected();
     test_truncated_packets();
     test_wrong_icmp_type_rejected();
+    test_concurrent_jobs_demux();
+    test_unreachable_ends_udp_trace();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
