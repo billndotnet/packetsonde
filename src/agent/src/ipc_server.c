@@ -279,8 +279,10 @@ int ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte)
                 return -1;
             }
 
-            /* Grow payload buffer if needed */
-            if (r->payload_len > r->payload_cap) {
+            /* Grow payload buffer if needed. Always allocate on the first
+             * frame, even when payload_len == 0, so the callback is never
+             * handed payload == NULL (handlers treat it as a C string). */
+            if (!r->payload || r->payload_len > r->payload_cap) {
                 free(r->payload);
                 r->payload = malloc(r->payload_len + 1);
                 if (!r->payload) {
@@ -300,7 +302,7 @@ int ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte)
              * channel[], which would hand the callback an empty channel and
              * silently break every empty-payload request (query.hosts, etc.). */
             if (r->payload_len == 0) {
-                if (r->payload) r->payload[0] = '\0';
+                r->payload[0] = '\0';
                 r->state       = PS_FRAME_CH_LEN;
                 r->len_pos     = 0;
                 r->channel_pos = 0;

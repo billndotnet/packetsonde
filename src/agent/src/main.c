@@ -365,6 +365,12 @@ static void on_ipc_frame(int client_fd, const char *channel,
     (void)userdata;
     (void)payload_len;
 
+    /* Defensive: every handler below treats payload as a NUL-terminated
+     * string (strstr/sscanf). The frame reader guarantees a non-NULL buffer,
+     * but the Redis path and any future caller may not. */
+    if (!channel) return;
+    if (!payload) payload = "";
+
     if (strcmp(channel, "traceroute.request") == 0) {
         struct ps_job job;
         memset(&job, 0, sizeof(job));
