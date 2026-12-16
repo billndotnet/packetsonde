@@ -382,12 +382,13 @@ static void test_tcp_checksum_consistency(void)
     CHECK(stored_cksum != 0, "checksum_consistency: checksum field is non-zero");
 
     /*
-     * Verify: pseudo-header(src=0, dst=target) + TCP-with-checksum must
-     * fold to 0xFFFF.
+     * Verify: pseudo-header(src = the packet's ip_src, dst=target) +
+     * TCP-with-checksum must fold to 0xFFFF. (This used to assume src=0,
+     * which is exactly the invalid checksum fixed for review H10.)
      */
     uint8_t pseudo[12 + 20];
     memset(pseudo, 0, 12);
-    /* src = 0 (bytes 0..3) */
+    memcpy(pseudo, buf + 12, 4);   /* ip_src as built */
     memcpy(pseudo + 4, &dst.sin_addr.s_addr, 4);
     pseudo[8] = 0;
     pseudo[9] = IPPROTO_TCP;
@@ -412,6 +413,30 @@ static void test_tcp_checksum_consistency(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+
+/* Review H10: SYN probe carries a real ip_src and a checksum valid for it. */
+static void test_syn_probe_wire_checksum(void)
+{
+    printf("test_syn_probe_wire_checksum:\n");
+    struct sockaddr_in dst; memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    uint8_t pkt[64];
+    assert(build_syn_probe_v4(pkt, sizeof(pkt), &dst, 40000, 22) == 40);
+    uint32_t ip_src; memcpy(&ip_src, pkt + 12, 4);
+    assert(ip_src == dst.sin_addr.s_addr);       /* loopback route -> 127.0.0.1 */
+    uint8_t pseudo[32];
+    memcpy(pseudo, pkt + 12, 8);
+    pseudo[8] = 0; pseudo[9] = IPPROTO_TCP;
+    uint16_t tl = htons(20); memcpy(pseudo + 10, &tl, 2);
+    memcpy(pseudo + 12, pkt + 20, 20);
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i += 2) { uint16_t w; memcpy(&w, pseudo + i, 2); sum += w; }
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    assert(sum == 0xffff);
+    printf("  PASS: SYN probe checksum valid for its ip_src\n");
+}
+
 int main(void)
 {
     printf("=== test_tcp_probe ===\n");
@@ -425,6 +450,7 @@ int main(void)
     test_parse_icmp_unreach_rejects();
     test_banner_port_detection();
     test_tcp_checksum_consistency();
+    test_syn_probe_wire_checksum();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
