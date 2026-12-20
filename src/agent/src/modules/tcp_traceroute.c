@@ -36,6 +36,7 @@
 #include "rdns.h"
 #include "log.h"
 #include "traceroute_fail.h"
+#include "traceroute_policy.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -53,9 +54,8 @@
 #  define PS_TCP_RX_VIA_PCAP 1
 #endif
 #define TCP_TR_PROBES         3
-#define TCP_TR_TIMEOUT_USEC   (3 * 1000000ULL)   /* 3 seconds */
-#define TCP_TR_MAX_DEAD_GAP  12   /* stop once N consecutive hops go dark after the path replied
-                                    * (same threshold as icmp/paris and dublin) */
+#define TCP_TR_TIMEOUT_USEC   PS_TR_SEQ_HOP_TIMEOUT_USEC   /* shared per-hop wait */
+#define TCP_TR_MAX_DEAD_GAP   PS_TR_MAX_DEAD_GAP
 #define TCP_TR_BASE_SRC_PORT  0x5053              /* "PS" — job_index added */
 #define TCP_TR_DEFAULT_PORT   443
 #define TCP_TR_DEFAULT_HOPS   30

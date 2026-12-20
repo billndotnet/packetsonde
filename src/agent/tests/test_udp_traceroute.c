@@ -446,6 +446,26 @@ static void test_udp_dead_gap_stops_trace(void)
     udp_tr_shutdown(&ctx);
 }
 
+/* Sequential methods (tcp, udp) wait one shared per-hop timeout of 1.5 s. */
+static void test_udp_hop_timeout(void)
+{
+    printf("test_udp_hop_timeout:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("UTO", "192.0.2.79");
+    udp_tr_on_job(&ctx, &r);
+    struct udp_trace_job *j = ujob(st, "UTO");
+    uint64_t sent = 0;
+    for (int k = 0; k < UDP_TR_PROBES; k++) if (j->probes[k].sent_usec > sent) sent = j->probes[k].sent_usec;
+    CHECK(UDP_TR_TIMEOUT_USEC == 1500000ULL, "udp: per-hop timeout is 1.5 s");
+    udp_tr_tick(&ctx, sent + 1400000ULL);
+    CHECK(ujob(st, "UTO")->cur_hop == 1, "udp: 1.4 s after the probes the hop is still waiting");
+    udp_tr_tick(&ctx, sent + 1600000ULL);
+    CHECK(ujob(st, "UTO")->cur_hop == 2, "udp: 1.6 s after the probes the hop times out");
+    udp_tr_shutdown(&ctx);
+}
+
 #include "priv_protocol.h"
 /* Review H9: v6 UDP trace hop address from the worker's synthetic header. */
 static void test_ipv6_hop_address_udp(void)
@@ -562,6 +582,7 @@ int main(void)
     test_concurrent_jobs_demux();
     test_unreachable_ends_udp_trace();
     test_udp_dead_gap_stops_trace();
+    test_udp_hop_timeout();
     test_ipv6_hop_address_udp();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
