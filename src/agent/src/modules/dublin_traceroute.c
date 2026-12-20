@@ -229,7 +229,10 @@ struct dublin_parse_result {
     int      is_time_exceeded;   /* 1 = TTL expired, 0 = port unreachable */
     uint16_t src_port;           /* inner UDP src port (= flow's src_port) */
     uint16_t dst_port;           /* inner UDP dst port (fixed) */
-    uint16_t inner_ip_id;        /* quoted IP ID: encodes (job, TTL) */
+    uint16_t inner_ip_id;        /* quoted IP ID: encodes (job, TTL); 0 if a translator zeroed it */
+    int      has_payload;        /* the reply quotes the 4-byte UDP payload (flow, hop) */
+    uint16_t payload_flow;       /* quoted payload: flow id */
+    uint16_t payload_hop;        /* quoted payload: hop (TTL) */
     int      is_unreach_other;   /* dest-unreachable other than port-unreachable */
     char     src_addr[64];       /* source address of outer ICMP response */
     char     inner_dst[64];      /* quoted original destination */
@@ -296,6 +299,18 @@ static struct dublin_parse_result parse_dublin_icmpv4(const uint8_t *pkt,
     memcpy(&dp, inner_udp + 2, 2);
     res.src_port = ntohs(sp);
     res.dst_port = ntohs(dp);
+
+    /* RFC 792 only requires 8 bytes of the original datagram, but most routers
+     * quote more. When the 4-byte payload (flow, hop) is there, it survives
+     * IPv4/IPv6 translation, which rewrites or zeroes the IP ID. */
+    if ((uint32_t)(8 + inner_hl + 8 + 4) <= icmp_len) {
+        uint16_t pf, ph;
+        memcpy(&pf, inner_udp + 8, 2);
+        memcpy(&ph, inner_udp + 10, 2);
+        res.payload_flow = ntohs(pf);
+        res.payload_hop  = ntohs(ph);
+        res.has_payload  = 1;
+    }
 
     res.is_time_exceeded = is_time_exceeded ? 1 : 0;
     res.is_unreach_other = is_unreach_other;
@@ -838,7 +853,17 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         /* Match src_port against current flow */
         if (pr.src_port != tj->flows[tj->cur_flow].src_port) continue;
         if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
-        if (pr.inner_ip_id != dublin_ip_id(tj->job_index, tj->cur_hop)) continue;
+        /* Attribute the reply to the probe in flight. Prefer the quoted payload
+         * (flow, hop); otherwise the quoted IP ID. A zero ID means a translator
+         * (464XLAT / NAT64, e.g. a carrier's 192.0.0.1) rewrote it: accept on
+         * ports + destination, since one probe per job is in flight. */
+        if (pr.has_payload) {
+            if (pr.payload_flow != (uint16_t)tj->cur_flow ||
+                pr.payload_hop  != (uint16_t)tj->cur_hop) continue;
+        } else if (pr.inner_ip_id != 0 &&
+                   pr.inner_ip_id != dublin_ip_id(tj->job_index, tj->cur_hop)) {
+            continue;
+        }
 
         uint64_t now = ps_platform_now_usec();
         tj->probe_replied = 1;

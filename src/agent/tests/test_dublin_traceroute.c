@@ -159,6 +159,40 @@ static void test_concurrent_demux(void)
     dublin_shutdown(&ctx);
 }
 
+/* Carrier translators (464XLAT / NAT64 at 192.0.0.1) zero the quoted IP ID.
+ * The reply must still be matched by ports + destination, and when the
+ * quoted UDP payload (flow, hop) is present it must disambiguate. */
+static void test_translated_ip_id(void)
+{
+    printf("test_translated_ip_id:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("T", "192.0.2.90");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "T");
+
+    uint8_t pkt[64];
+    uint32_t n = mk(pkt, "192.0.0.1", "192.0.2.90", ICMP_TYPE_TIME_EXCEEDED, 0,
+                    j->flows[0].src_port, 0 /* translator zeroed the IP ID */);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 1, "translated: zero IP ID, no payload -> matched by ports");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"192.0.0.1\"") == 1,
+          "translated: hop published for the translator address");
+
+    /* Quoted payload present: (flow, hop) must agree with the probe in flight. */
+    uint16_t fl = htons(1), wrong = htons(9), right = htons((uint16_t)j->cur_hop);
+    n = mk(pkt, "192.0.0.1", "192.0.2.90", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[1].src_port, 0);
+    /* payload sits right after the 8-byte inner UDP header at offset 56 */
+    uint8_t big[64]; memcpy(big, pkt, 56); memcpy(big + 56, &fl, 2); memcpy(big + 58, &wrong, 2);
+    dublin_on_response(&ctx, big, 60, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 1, "translated: quoted payload with wrong hop is ignored");
+    memcpy(big + 58, &right, 2);
+    dublin_on_response(&ctx, big, 60, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 2, "translated: quoted payload with right flow/hop accepted");
+    dublin_shutdown(&ctx);
+}
+
 /* Reached flows stop being probed; completion is also published on
  * traceroute.complete; admin-prohibited ends a flow (H12). */
 static void test_completion_and_unreach(void)
@@ -198,6 +232,7 @@ int main(void)
     printf("=== test_dublin_traceroute ===\n");
     test_flow_constant_across_ttls();
     test_concurrent_demux();
+    test_translated_ip_id();
     test_completion_and_unreach();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
