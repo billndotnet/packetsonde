@@ -28,6 +28,7 @@
 #include "json.h"
 #include "rdns.h"
 #include "log.h"
+#include "traceroute_fail.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -694,6 +695,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("udp_traceroute: all %d job slots busy, dropping job '%s'",
                 UDP_TR_MAX_JOBS, job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -711,6 +713,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("udp_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
+        ps_tr_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -732,10 +735,12 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     /* Check we have the required sockets */
     if (tj->af == AF_INET && (st->send_sock4 < 0 || st->recv_sock4 < 0)) {
         ps_warn("udp_traceroute: missing IPv4 sockets for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
     if (tj->af == AF_INET6 && (st->send_sock6 < 0 || st->recv_sock6 < 0)) {
         ps_warn("udp_traceroute: missing IPv6 sockets for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
 

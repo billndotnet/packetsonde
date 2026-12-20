@@ -227,9 +227,31 @@ static void test_completion_and_unreach(void)
     dublin_shutdown(&ctx);
 }
 
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_failed_start_completes_dublin(void)
+{
+    printf("test_failed_start_completes_dublin:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = dreq(id, "192.0.2.62");
+        dublin_on_job(&ctx, &f);
+    }
+    struct ps_job over = dreq("OVER", "192.0.2.62");
+    CHECK(dublin_on_job(&ctx, &over) == -1, "dublin fail: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"OVER\"") == 1, "dublin fail: complete published");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"error\",\"error\":\"no_job_slots\"") == 1,
+          "dublin fail: reason=error, error=no_job_slots");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
+    test_failed_start_completes_dublin();
     test_flow_constant_across_ttls();
     test_concurrent_demux();
     test_translated_ip_id();

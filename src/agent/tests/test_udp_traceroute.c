@@ -482,9 +482,31 @@ static void test_ipv6_hop_address_udp(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_failed_start_completes_udp(void)
+{
+    printf("test_failed_start_completes_udp:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    for (int i = 0; i < UDP_TR_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = ujobreq(id, "192.0.2.61");
+        udp_tr_on_job(&ctx, &f);
+    }
+    struct ps_job over = ujobreq("OVER", "192.0.2.61");
+    CHECK(udp_tr_on_job(&ctx, &over) == -1, "udp fail: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"OVER\"") == 1, "udp fail: complete published");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"error\",\"error\":\"no_job_slots\"") == 1,
+          "udp fail: reason=error, error=no_job_slots");
+    udp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_udp_traceroute ===\n");
+    test_failed_start_completes_udp();
 
     test_parse_time_exceeded_with_udp();
     test_parse_port_unreachable();

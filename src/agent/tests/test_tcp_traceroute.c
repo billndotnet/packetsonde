@@ -534,9 +534,35 @@ static void test_tcp_dead_gap_stops_trace(void)
     tcp_tr_shutdown(&ctx);
 }
 
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_tcp_failed_start_completes(void)
+{
+    printf("test_tcp_failed_start_completes:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "T6");
+    snprintf(r.destination, sizeof(r.destination), "2001:db8::1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 6; r.tcp_port = 443;
+    CHECK(tcp_tr_on_job(&ctx, &r) == -1, "tcp fail: IPv6 returns -1");
+    int done = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"job_id\":\"T6\"") &&
+            strstr(g_tpub[i].json, "\"reason\":\"error\",\"error\":\"ipv6_unsupported\"")) done = 1;
+    CHECK(done, "tcp fail: complete reason=error, error=ipv6_unsupported");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
+    test_tcp_failed_start_completes();
 
     test_tcp_checksum();
     test_parse_icmp_time_exceeded_with_tcp();

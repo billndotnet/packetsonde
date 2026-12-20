@@ -32,6 +32,7 @@
 #include "json.h"
 #include "rdns.h"
 #include "log.h"
+#include "traceroute_fail.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -657,6 +658,7 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("tcp_traceroute: all %d job slots busy, dropping job '%s'",
                 TCP_TR_MAX_JOBS, job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -677,6 +679,7 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("tcp_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
+        ps_tr_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -699,11 +702,13 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     /* Check we have the right send socket */
     if (tj->af == AF_INET && st->tcp_sock4 < 0) {
         ps_warn("tcp_traceroute: no IPv4 TCP socket for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
     if (tj->af == AF_INET6) {
         ps_warn("tcp_traceroute: IPv6 TCP traceroute not yet supported for job '%s'",
                 job->job_id);
+        ps_tr_publish_failure(ctx, job, "ipv6_unsupported");
         return -1;
     }
 
