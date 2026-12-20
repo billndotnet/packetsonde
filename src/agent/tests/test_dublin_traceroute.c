@@ -273,6 +273,7 @@ static void test_failed_start_completes_dublin(void)
     CHECK(count_pub("traceroute.complete", "\"job_id\":\"OVER\"") == 1, "dublin fail: complete published");
     CHECK(count_pub("traceroute.complete", "\"reason\":\"error\",\"error\":\"no_job_slots\"") == 1,
           "dublin fail: reason=error, error=no_job_slots");
+    CHECK(count_pub("dublin.complete", "\"job_id\":\"OVER\"") == 1, "dublin fail: dublin.complete published too");
     dublin_shutdown(&ctx);
 }
 

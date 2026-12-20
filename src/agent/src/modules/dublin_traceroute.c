@@ -752,6 +752,29 @@ static void dublin_shutdown(ps_module_ctx_t *ctx)
     ps_info("dublin_traceroute: shutdown");
 }
 
+/* A claimed job that cannot start ends on both completion channels, so a
+ * client waiting on dublin.complete does not hang either. */
+static void dublin_publish_failure(ps_module_ctx_t *ctx, const struct ps_job *job, const char *error)
+{
+    ps_tr_publish_failure(ctx, job, error);
+    if (!ctx || !ctx->publish || !job) return;
+    char buf[4096];
+    struct ps_json j;
+    ps_json_init(&j, buf, sizeof(buf));
+    ps_json_object_begin(&j);
+    ps_json_key_string(&j, "job_id",              job->job_id);
+    ps_json_key_string(&j, "destination",         job->destination);
+    ps_json_key_bool  (&j, "reached_destination", 0);
+    ps_json_key_int   (&j, "flow_count",          0);
+    ps_json_key_int   (&j, "unique_paths",        0);
+    ps_json_array_begin(&j, "paths");
+    ps_json_array_end(&j);
+    ps_json_key_string(&j, "error",               error);
+    ps_json_object_end(&j);
+    if (ps_json_finish(&j) > 0)
+        ctx->publish(ctx, "dublin.complete", buf, (uint32_t)j.len);
+}
+
 static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 {
     struct dublin_state *st = (struct dublin_state *)ctx->userdata;
@@ -763,7 +786,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     if (st->send_sock4 < 0 || st->recv_sock4 < 0) {
         ps_warn("dublin_traceroute: sockets not ready, dropping job '%s'", job->job_id);
-        ps_tr_publish_failure(ctx, job, "no_socket");
+        dublin_publish_failure(ctx, job, "no_socket");
         return -1;
     }
 
@@ -771,7 +794,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("dublin_traceroute: all %d job slots busy, dropping job '%s'",
                 DUBLIN_MAX_JOBS, job->job_id);
-        ps_tr_publish_failure(ctx, job, "no_job_slots");
+        dublin_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -785,7 +808,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("dublin_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
-        ps_tr_publish_failure(ctx, job, "dns_failed");
+        dublin_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -847,8 +870,8 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (pr.dst_port != DUBLIN_BASE_DST_PORT) return;
 
-    /* Find the job: (src_port of its current flow, quoted destination,
-     * quoted IP ID == this job's id for the TTL in flight). */
+    /* Find the job: (src_port of its current flow, quoted destination, and
+     * either the quoted payload or the quoted IP ID naming the probe in flight). */
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
         if (!tj->active) continue;
