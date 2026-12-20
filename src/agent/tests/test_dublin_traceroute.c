@@ -81,7 +81,11 @@ static struct ps_job dreq(const char *id, const char *dst)
     j.max_hops = 30; j.af = 4;
     return j;
 }
-/* ICMP reply quoting a probe (sport, ip_id) to target. */
+/* Hop the quoted probe was sent at when the IP ID is 0 (a translator zeroed it). */
+static int g_mk_hop = 1;
+/* ICMP reply quoting a probe (sport, ip_id) to target. The quoted UDP length
+ * is 12 + hop, as the probe's is: that is how a reply proves its hop when the
+ * IP ID is gone. */
 static uint32_t mk(uint8_t *pkt, const char *from, const char *target, uint8_t type, uint8_t code,
                    uint16_t sport, uint16_t ip_id)
 {
@@ -94,7 +98,9 @@ static uint32_t mk(uint8_t *pkt, const char *from, const char *target, uint8_t t
     uint16_t idn = htons(ip_id); memcpy(pkt + 32, &idn, 2);
     inet_pton(AF_INET, target, &a); memcpy(pkt + 44, &a, 4);
     uint16_t sp = htons(sport), dp = htons(DUBLIN_BASE_DST_PORT);
-    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2);
+    int hop = (ip_id & 0xFF) ? (ip_id & 0xFF) : g_mk_hop;
+    uint16_t ul = htons((uint16_t)(12 + hop));
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2); memcpy(pkt + 52, &ul, 2);
     return 56;
 }
 
@@ -184,6 +190,9 @@ static void test_translated_ip_id(void)
     dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
     CHECK(j->flows[0].answered, "translated: zero IP ID, no payload -> matched by ports");
     CHECK(strcmp(j->flows[0].addr, "192.0.0.1") == 0, "translated: the translator address is recorded");
+    dublin_tick(&ctx, j->hop_sent_usec + 900000ULL);
+    CHECK(count_pub("traceroute.hop", "\"address\":\"192.0.0.1\"") >= 1,
+          "translated: a hop frame is published for the translator address");
 
     /* Quoted payload present: (flow, hop) must agree with the probe in flight. */
     uint16_t fl = htons(1), wrong = htons(9), right = htons((uint16_t)j->cur_hop);
@@ -262,7 +271,9 @@ static void test_parallel_send(void)
     }
     CHECK(same_ttl, "parallel: all first probes use TTL 1");
     CHECK(distinct, "parallel: each flow has its own source port");
-    CHECK(j->hop_sent_usec != 0, "parallel: the hop window start is recorded");
+    int stamped = j->hop_sent_usec != 0;
+    for (int f = 0; f < j->flow_count; f++) if (j->flows[f].sent_usec == 0) stamped = 0;
+    CHECK(stamped, "parallel: the window start and every flow's send time are recorded");
     dublin_shutdown(&ctx);
 }
 
@@ -295,7 +306,7 @@ static void test_hop_closes_when_all_answered(void)
         if (!strstr(g_pub[i].json, want)) order = 0;
         k++;
     }
-    CHECK(order, "parallel: frames are published in flow order");
+    CHECK(order && k == DUBLIN_DEFAULT_FLOWS, "parallel: frames are published in flow order, one per flow");
     dublin_shutdown(&ctx);
 }
 
@@ -355,6 +366,122 @@ static void test_dead_gap_costs_one_window_per_hop(void)
     dublin_shutdown(&ctx);
 }
 
+/* ---- Review follow-ups: attribution, partial flows, termination ---- */
+
+static void test_late_untagged_reply_rejected(void)
+{
+    printf("test_late_untagged_reply_rejected:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("LT", "192.0.2.110");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "LT");
+    dublin_tick(&ctx, j->hop_sent_usec + 900000ULL);        /* hop 1 expires silent; hop 2 now pending */
+    CHECK(j->cur_hop == 2, "late: hop 1 closed, hop 2 pending");
+
+    uint8_t pkt[64];
+    g_mk_hop = 1;                                            /* a hop-1 reply, late, ID zeroed by a translator */
+    uint32_t n = mk(pkt, "192.0.0.1", "192.0.2.110", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[0].src_port, 0);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(!j->flows[0].answered, "late: a stale hop-1 reply is not taken for hop 2");
+
+    g_mk_hop = 2;                                            /* the real hop-2 reply, same zeroed ID */
+    n = mk(pkt, "192.0.0.1", "192.0.2.110", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[0].src_port, 0);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(j->flows[0].answered, "late: the hop-2 reply is accepted");
+    g_mk_hop = 1;
+    dublin_shutdown(&ctx);
+}
+
+static void test_duplicate_reply_ignored(void)
+{
+    printf("test_duplicate_reply_ignored:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("DR", "192.0.2.111");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "DR");
+    uint8_t pkt[64]; uint32_t n = 0;
+    for (int f = 0; f < DUBLIN_DEFAULT_FLOWS; f++) {
+        n = mk(pkt, "10.9.9.9", "192.0.2.111", ICMP_TYPE_TIME_EXCEEDED, 0,
+               j->flows[f].src_port, dublin_ip_id(j->job_index, 1));
+        dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    }
+    CHECK(j->cur_hop == 2, "dup: hop 1 closed by the answers");
+    int frames = hop_frames("DR", 2);
+    g_mk_hop = 1;                                            /* a duplicate of a hop-1 reply, ID zeroed */
+    n = mk(pkt, "10.9.9.9", "192.0.2.111", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[0].src_port, 0);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(!j->flows[0].answered && j->cur_hop == 2 && hop_frames("DR", 2) == frames,
+          "dup: a duplicate hop-1 reply does not answer hop 2");
+    dublin_tick(&ctx, ps_platform_now_usec());               /* a tick right after must not re-close the hop */
+    CHECK(j->cur_hop == 2, "dup: a fresh-clock tick does not re-close the hop a reply just opened");
+    dublin_shutdown(&ctx);
+}
+
+static void test_partial_flows_continue(void)
+{
+    printf("test_partial_flows_continue:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("PF", "192.0.2.112");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "PF");
+    uint8_t pkt[64];
+    uint32_t n = mk(pkt, "192.0.2.112", "192.0.2.112", ICMP_TYPE_DEST_UNREACHABLE, 3,
+                    j->flows[0].src_port, dublin_ip_id(j->job_index, 1));        /* flow 0 reaches the host */
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    for (int f = 1; f < DUBLIN_DEFAULT_FLOWS; f++) {
+        n = mk(pkt, "10.9.9.4", "192.0.2.112", ICMP_TYPE_TIME_EXCEEDED, 0,
+               j->flows[f].src_port, dublin_ip_id(j->job_index, 1));
+        dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    }
+    CHECK(djob(st, "PF") != NULL && j->cur_hop == 2, "partial: the job goes on while some flows are unfinished");
+    CHECK(sent_at_ttl(2) == DUBLIN_DEFAULT_FLOWS - 1, "partial: the finished flow is not probed again");
+    dublin_tick(&ctx, j->hop_sent_usec + 900000ULL);
+    CHECK(hop_frames("PF", 2) == DUBLIN_DEFAULT_FLOWS - 1, "partial: hop 2 has a frame for each of the five live flows");
+    dublin_shutdown(&ctx);
+}
+
+static void test_max_hops_ends_job(void)
+{
+    printf("test_max_hops_ends_job:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("MH", "192.0.2.113");
+    r.max_hops = 2;
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "MH");
+    dublin_tick(&ctx, j->hop_sent_usec + 900000ULL);
+    j = djob(st, "MH");
+    CHECK(j != NULL && j->cur_hop == 2, "max_hops: hop 2 is the last hop probed");
+    dublin_tick(&ctx, j->hop_sent_usec + 900000ULL);
+    CHECK(djob(st, "MH") == NULL, "max_hops: the job ends after hop 2");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"max_hops\"") == 1, "max_hops: reason max_hops");
+    CHECK(g_sent_n == 2 * DUBLIN_DEFAULT_FLOWS, "max_hops: no probes beyond hop 2");
+    dublin_shutdown(&ctx);
+}
+
+static void test_rtt_stamped_after_send(void)
+{
+    printf("test_rtt_stamped_after_send:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("RT", "192.0.2.114");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "RT");
+    int ok = 1;
+    for (int f = 0; f < j->flow_count; f++)
+        if (j->flows[f].sent_usec == 0 || j->flows[f].sent_usec > j->hop_sent_usec) ok = 0;
+    CHECK(ok, "rtt: every flow's send time is set and not after the window start");
+    dublin_shutdown(&ctx);
+}
+
 /* Reached flows stop being probed; completion is also published on
  * traceroute.complete; admin-prohibited ends a flow (H12). */
 static void test_completion_and_unreach(void)
@@ -381,6 +508,8 @@ static void test_completion_and_unreach(void)
     }
     CHECK(djob(st, "C") == NULL, "dublin: job ends when every flow is finished");
     CHECK(g_sent_n == sent_before, "dublin: no probes sent at hop 2 once every flow is finished");
+    CHECK(count_pub("traceroute.hop", "\"job_id\":\"C\"") == DUBLIN_DEFAULT_FLOWS, "dublin: one hop-1 frame per flow");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"reached\"") == 1, "dublin: reason reached");
     CHECK(count_pub("dublin.complete", NULL) == 1, "dublin: dublin.complete still published");
     CHECK(count_pub("traceroute.complete", "\"job_id\":\"C\"") == 1, "dublin: traceroute.complete published");
     CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "dublin: reached (flow 0)");
@@ -446,6 +575,11 @@ int main(void)
     test_hop_closes_when_all_answered();
     test_one_window_for_silent_flows();
     test_dead_gap_costs_one_window_per_hop();
+    test_late_untagged_reply_rejected();
+    test_duplicate_reply_ignored();
+    test_partial_flows_continue();
+    test_max_hops_ends_job();
+    test_rtt_stamped_after_send();
     test_zero_padded_quote();
     test_completion_and_unreach();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);

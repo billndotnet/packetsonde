@@ -7,14 +7,19 @@
  * differently, revealing diamond topologies (divergence + convergence points).
  *
  * Probe identifier: source port varies per flow (33000 + flow_index * 1024).
- * Hop identification: destination port = 33434 + hop (1-based).
- * Payload: 2-byte flow_id (identifies which flow in the ICMP echo).
+ * The destination port is fixed, so a flow's 5-tuple is constant across TTLs.
+ * Hop identification, in the order a reply can prove it:
+ *   - the quoted 4-byte payload (flow id, hop),
+ *   - the quoted IP ID, (job << 8) | ttl,
+ *   - the quoted UDP length, 12 + hop (the probe is zero-padded by `hop` bytes).
+ * The last two survive differently: a translator (464XLAT / NAT64) rewrites
+ * the IP ID but preserves the UDP length, which sits in the 8 bytes every
+ * router must quote.
  *
- * State machine: probe all flows at TTL N before advancing to TTL N+1.
- *   cur_hop=1, cur_flow=0 → probe flow 0 at TTL 1
- *   → reply/timeout → record → advance cur_flow
- *   → all flows done at TTL 1 → cur_hop=2, cur_flow=0
- *   → repeat until all flows reached or max_hops
+ * State machine: each hop is probed on every unfinished flow at once.
+ *   cur_hop=1 → send TTL 1 on all flows, one shared window (DUBLIN_TIMEOUT_USEC)
+ *   → every flow answered, or the window expires → publish one frame per flow
+ *   → cur_hop=2 → repeat until all flows finish, a dead gap, or max_hops
  */
 
 #include <stdio.h>
@@ -47,7 +52,7 @@
 #define DUBLIN_MAX_JOBS        64
 #define DUBLIN_MAX_FLOWS       32
 #define DUBLIN_DEFAULT_FLOWS   6
-#define DUBLIN_TIMEOUT_USEC    (800 * 1000ULL)   /* per-probe wait: 800ms (was 3s -> dominated wall time) */
+#define DUBLIN_TIMEOUT_USEC    (800 * 1000ULL)   /* wait per hop window: 800ms (was 3s per probe) */
 #define DUBLIN_MAX_DEAD_GAP    PS_TR_MAX_DEAD_GAP
 #define DUBLIN_BASE_SRC_PORT   33000
 #define DUBLIN_PORT_STRIDE     1024
@@ -160,14 +165,14 @@ static void dublin_generate_ports(struct dublin_trace_job *job)
 
 /*
  * Build an IPv4 UDP probe with IP_HDRINCL:
- *   [20-byte IP header][8-byte UDP header][4-byte payload]
+ *   [20-byte IP header][8-byte UDP header][4-byte payload][hop bytes of zero padding]
  *
  * src_port varies per flow; dst_port is fixed, so a flow's 5-tuple is
  * constant across TTLs (that is what makes the per-flow hop lists real
  * paths). The TTL is carried in the IP ID instead (ip_id), which routers
  * quote back in time-exceeded / unreachable replies.
  * Payload encodes flow_id (2 bytes) + hop (2 bytes).
- * Returns total length (32), or 0 on error.
+ * Returns total length (32 + hop: the UDP length encodes the hop), or 0 on error.
  */
 static uint32_t build_dublin_udpv4_probe(uint8_t *buf, size_t bufsz,
                                           uint8_t ttl,
@@ -177,15 +182,19 @@ static uint32_t build_dublin_udpv4_probe(uint8_t *buf, size_t bufsz,
                                           uint16_t flow_id,
                                           uint16_t ip_id)
 {
-    if (bufsz < 32) return 0;
+    if (hop < 1 || bufsz < (size_t)(32 + hop)) return 0;
 
-    const uint16_t udp_total = 12;     /* 8 header + 4 payload */
+    /* 8 header + 4 payload + `hop` bytes of zero padding. The UDP length field is
+     * inside the 8 bytes every router must quote, and a translator preserves it,
+     * so a reply can prove which hop it answers even when the IP ID is rewritten. */
+    const uint16_t udp_total = (uint16_t)(12 + hop);
     const uint16_t ip_total  = 20 + udp_total;
     const uint16_t dst_port  = DUBLIN_BASE_DST_PORT;
 
+    memset(buf, 0, 32 + (size_t)hop);          /* header, payload and the zero padding */
+
     /* IP header (20 bytes) */
     struct ip *iph = (struct ip *)buf;
-    memset(iph, 0, 20);
     iph->ip_v   = 4;
     iph->ip_hl  = 5;
 #ifdef __APPLE__
@@ -220,7 +229,7 @@ static uint32_t build_dublin_udpv4_probe(uint8_t *buf, size_t bufsz,
     memcpy(payload + 0, &fi, 2);
     memcpy(payload + 2, &hn, 2);
 
-    return 32;
+    return 32 + (uint32_t)hop;
 }
 
 /* ------------------------------------------------------------------ */
@@ -233,6 +242,7 @@ struct dublin_parse_result {
     uint16_t src_port;           /* inner UDP src port (= flow's src_port) */
     uint16_t dst_port;           /* inner UDP dst port (fixed) */
     uint16_t inner_ip_id;        /* quoted IP ID: encodes (job, TTL); 0 if a translator zeroed it */
+    uint16_t inner_udp_len;      /* quoted UDP length: 12 + hop (survives translation) */
     int      has_payload;        /* the reply quotes the 4-byte UDP payload (flow, hop) */
     uint16_t payload_flow;       /* quoted payload: flow id */
     uint16_t payload_hop;        /* quoted payload: hop (TTL) */
@@ -302,6 +312,7 @@ static struct dublin_parse_result parse_dublin_icmpv4(const uint8_t *pkt,
     memcpy(&dp, inner_udp + 2, 2);
     res.src_port = ntohs(sp);
     res.dst_port = ntohs(dp);
+    { uint16_t ul; memcpy(&ul, inner_udp + 4, 2); res.inner_udp_len = ntohs(ul); }
 
     /* RFC 792 only requires 8 bytes of the original datagram, but most routers
      * quote more. When the 4-byte payload (flow, hop) is there, it survives
@@ -572,16 +583,13 @@ static struct dublin_trace_job *find_free_dublin_job(struct dublin_state *st)
     return NULL;
 }
 
-/*
- * Send a single probe for (cur_hop, cur_flow).
- */
 /* Probe the current hop on every flow that has not finished, all at once. */
 static void dublin_send_hop(ps_module_ctx_t *ctx, struct dublin_state *st,
                             struct dublin_trace_job *job)
 {
-    uint8_t buf[64];
+    uint8_t buf[160];                       /* 32 + hop (hop <= DUBLIN_MAX_HOPS) */
     const int hop = job->cur_hop;
-    const uint64_t now = ps_platform_now_usec();
+    int probes = 0;
 
     for (int f = 0; f < job->flow_count; f++) {
         struct dublin_flow *fl = &job->flows[f];
@@ -589,7 +597,7 @@ static void dublin_send_hop(ps_module_ctx_t *ctx, struct dublin_state *st,
         if (fl->reached || fl->unreach) continue;    /* finished flows are no longer probed */
 
         fl->pending   = 1;
-        fl->sent_usec = now;
+        fl->sent_usec = ps_platform_now_usec();   /* restamped after the send below */
         uint32_t pkt_len = build_dublin_udpv4_probe(
             buf, sizeof(buf), (uint8_t)hop,
             (const struct sockaddr_in *)&job->dest_sa,
@@ -602,10 +610,12 @@ static void dublin_send_hop(ps_module_ctx_t *ctx, struct dublin_state *st,
         }
         ctx->send_raw(ctx, st->send_sock4, (uint8_t)hop,
                       (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+        fl->sent_usec = ps_platform_now_usec();   /* RTT counts from the send, not the loop start */
+        probes++;
     }
-    job->hop_sent_usec = now;
-    ps_debug("dublin_traceroute: sent hop %d on %d flows for job '%s'",
-             hop, job->flow_count, job->job_id);
+    /* The window starts once the last probe is out. */
+    job->hop_sent_usec = ps_platform_now_usec();
+    ps_debug("dublin_traceroute: sent hop %d: %d probes for job '%s'", hop, probes, job->job_id);
 }
 
 /* The hop is over (every flow answered, or the window expired): publish one
@@ -847,17 +857,18 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
              * Either proof is enough:
              *   - the quoted payload (flow, hop) names this probe, or
              *   - the quoted IP ID is non-zero and equals (job, TTL).
-             * A zero IP ID means a translator (464XLAT / NAT64, e.g. a carrier's
-             * 192.0.0.1) rewrote it; with no payload to check either, accept on
-             * ports + destination: each flow has one probe in flight. A payload
-             * that names a different probe, with no valid ID, is a stale reply. */
+             * A translator (464XLAT / NAT64, e.g. a carrier's 192.0.0.1) zeroes or
+             * rewrites the IP ID; with no payload quoted either, the quoted UDP
+             * length (12 + hop) still names the hop. A reply that proves a different
+             * hop by any of these is stale or a duplicate. */
             const int payload_ok = pr.has_payload &&
                                    pr.payload_flow == (uint16_t)f &&
                                    pr.payload_hop  == (uint16_t)tj->cur_hop;
             const int id_ok      = pr.inner_ip_id != 0 &&
                                    pr.inner_ip_id == dublin_ip_id(tj->job_index, tj->cur_hop);
-            const int untagged   = !pr.has_payload && pr.inner_ip_id == 0;
-            if (!payload_ok && !id_ok && !untagged) continue;
+            const int len_ok     = !pr.has_payload &&
+                                   pr.inner_udp_len == (uint16_t)(12 + tj->cur_hop);
+            if (!payload_ok && !id_ok && !len_ok) continue;
 
             fl->answered = 1;
             fl->rtt_ms   = (double)(ps_platform_now_usec() - fl->sent_usec) / 1000.0;
