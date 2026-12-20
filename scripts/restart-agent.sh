@@ -4,7 +4,7 @@
 #   scripts/restart-agent.sh --build    rebuild agent + cli first
 #
 # Environment (all optional):
-#   PS_CAPTURE_INTERFACE   capture interface (default: en16)
+#   PS_CAPTURE_INTERFACE   capture interface (default: en0)
 #   PS_TRACEROUTE_RDNS     reverse-DNS on hops (default: off)
 #   PS_AGENT_SOCKET        IPC socket path (default: /tmp/packetsonde-agent.sock)
 #
@@ -41,6 +41,6 @@ fi
 echo "restart-agent: binary built $(stat -f '%Sm' build/src/agent/packetsonded 2>/dev/null || stat -c '%y' build/src/agent/packetsonded)"
 exec sudo env \
     PS_TRACEROUTE_RDNS="${PS_TRACEROUTE_RDNS:-off}" \
-    PS_CAPTURE_INTERFACE="${PS_CAPTURE_INTERFACE:-en16}" \
+    PS_CAPTURE_INTERFACE="${PS_CAPTURE_INTERFACE:-en0}" \
     ${PS_AGENT_SOCKET:+PS_AGENT_SOCKET="$PS_AGENT_SOCKET"} \
     ./run-agent.sh
