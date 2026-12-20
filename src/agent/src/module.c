@@ -86,10 +86,28 @@ void ps_module_registry_tick_all(struct ps_module_registry *reg, uint64_t now_us
     }
 }
 
+void ps_module_registry_set_exclusive(struct ps_module_registry *reg, int handle_id,
+                                      const ps_module_t *mod)
+{
+    if (handle_id < 0 || handle_id >= PS_REG_MAX_HANDLES) return;
+    reg->exclusive[handle_id] = mod;
+}
+
 void ps_module_registry_dispatch_packet(struct ps_module_registry *reg,
                                          const uint8_t *pkt, uint32_t len,
                                          uint64_t ts_usec, int handle_id)
 {
+    /* A handle owned by one module (an active module's private capture, which
+     * may be loopback/utun rather than Ethernet) goes to that module alone. */
+    if (handle_id >= 0 && handle_id < PS_REG_MAX_HANDLES && reg->exclusive[handle_id]) {
+        const ps_module_t *owner = reg->exclusive[handle_id];
+        for (int i = 0; i < reg->count; i++) {
+            struct ps_module_instance *inst = &reg->instances[i];
+            if (inst->module != owner || !inst->enabled || !owner->on_packet) continue;
+            owner->on_packet(&inst->ctx, pkt, len, ts_usec, handle_id);
+        }
+        return;
+    }
     for (int i = 0; i < reg->count; i++) {
         struct ps_module_instance *inst = &reg->instances[i];
         if (!inst->enabled) continue;
