@@ -503,10 +503,32 @@ static void test_failed_start_completes_udp(void)
     udp_tr_shutdown(&ctx);
 }
 
+/* Backslashes double when JSON-escaped: a long hostile destination must not
+ * overflow the failure payload and silently swallow the completion. */
+static void test_failed_start_long_destination(void)
+{
+    printf("test_failed_start_long_destination:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    for (int i = 0; i < UDP_TR_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = ujobreq(id, "192.0.2.63");
+        udp_tr_on_job(&ctx, &f);
+    }
+    char dest[256];
+    memset(dest, '\\', 255); dest[255] = '\0';
+    struct ps_job over = ujobreq("LONG", dest);
+    CHECK(udp_tr_on_job(&ctx, &over) == -1, "long dest: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"LONG\"") == 1,
+          "long dest: failure completion still published");
+    udp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_udp_traceroute ===\n");
     test_failed_start_completes_udp();
+    test_failed_start_long_destination();
 
     test_parse_time_exceeded_with_udp();
     test_parse_port_unreachable();

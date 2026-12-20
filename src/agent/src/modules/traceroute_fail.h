@@ -20,7 +20,9 @@ static inline void ps_tr_publish_failure(ps_module_ctx_t *ctx, const struct ps_j
                                          const char *error)
 {
     if (!ctx || !ctx->publish || !job) return;
-    char buf[512];
+    /* Worst case: a 255-byte destination plus a 63-byte job id where every
+     * byte is a control character (6 bytes each once JSON-escaped), ~2 KB. */
+    char buf[4096];
     struct ps_json j;
     ps_json_init(&j, buf, sizeof(buf));
     ps_json_object_begin(&j);
