@@ -488,6 +488,52 @@ static void test_tcp_unreachable_ends_trace(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* A path that replied and then goes dark stops after 12 silent hops with
+ * reason=dead_gap, same rule as icmp/paris and dublin. */
+static void test_tcp_dead_gap_stops_trace(void)
+{
+    printf("test_tcp_dead_gap_stops_trace:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "TG");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.2");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+
+    /* Hop 1 answers (time exceeded quoting our SYN, seq = hop). */
+    uint8_t pkt[56]; memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a; inet_pton(AF_INET, "10.7.7.7", &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = 11; pkt[21] = 0;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_TCP;
+    inet_pton(AF_INET, "127.0.0.2", &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(port), dp = htons(443); uint32_t sq = htonl(1);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2); memcpy(pkt + 52, &sq, 4);
+    tcp_tr_on_response(&ctx, pkt, sizeof(pkt), 0, st->icmp_sock4);
+    CHECK(st->jobs[0].active && st->jobs[0].cur_hop == 2, "tcp dead gap: hop 1 answered, now probing hop 2");
+
+    /* 11 silent hops: still running. */
+    for (int i = 0; i < 11; i++) tcp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(st->jobs[0].active, "tcp dead gap: 11 silent hops do not stop the trace");
+    /* The 12th silent hop ends it. */
+    tcp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(!st->jobs[0].active, "tcp dead gap: 12 silent hops stop the trace");
+    int dead = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"reason\":\"dead_gap\"")) dead = 1;
+    CHECK(dead, "tcp dead gap: complete reason=dead_gap");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -501,6 +547,7 @@ int main(void)
     test_learn_src_loopback();
     test_synack_validation();
     test_tcp_unreachable_ends_trace();
+    test_tcp_dead_gap_stops_trace();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

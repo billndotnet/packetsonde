@@ -41,6 +41,8 @@
 #define TCP_TR_MAX_JOBS       64
 #define TCP_TR_PROBES         3
 #define TCP_TR_TIMEOUT_USEC   (3 * 1000000ULL)   /* 3 seconds */
+#define TCP_TR_MAX_DEAD_GAP  12   /* stop once N consecutive hops go dark after the path replied
+                                    * (same threshold as icmp/paris and dublin) */
 #define TCP_TR_BASE_SRC_PORT  0x5053              /* "PS" — job_index added */
 #define TCP_TR_DEFAULT_PORT   443
 #define TCP_TR_DEFAULT_HOPS   30
@@ -82,6 +84,8 @@ struct tcp_trace_job {
     int      probes_replied;         /* count of replies received for cur_hop */
 
     int      reached;                /* destination responded */
+    int      any_reply_seen;         /* the path has replied at least once (arms the dead-gap stop) */
+    int      consec_dead_hops;       /* consecutive silent hops after any_reply_seen */
     struct in_addr src4;             /* our source address toward dest (0 = unknown) */
 };
 
@@ -564,9 +568,14 @@ static void tcp_advance_hop(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
                     is_filtered, pr);
 
     const int unreach = pr && pr->is_unreach;
-    if (job->reached || unreach || job->cur_hop >= job->max_hops) {
+    const int answered = !is_filtered && hop_addr && hop_addr[0];
+    if (answered) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
+    else if (job->any_reply_seen) { job->consec_dead_hops++; }
+    const int dead_gap = job->any_reply_seen && job->consec_dead_hops >= TCP_TR_MAX_DEAD_GAP;
+    if (job->reached || unreach || dead_gap || job->cur_hop >= job->max_hops) {
         const char *reason = unreach && !job->reached ? "unreachable"
-                           : job->reached ? "reached" : "max_hops";
+                           : job->reached ? "reached"
+                           : dead_gap ? "dead_gap" : "max_hops";
         tcp_publish_complete(ctx, job, job->reached, job->cur_hop, reason);
         memset(job, 0, sizeof(*job));  /* free the slot */
         return;

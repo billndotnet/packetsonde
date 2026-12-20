@@ -421,6 +421,31 @@ static void test_unreachable_ends_udp_trace(void)
     udp_tr_shutdown(&ctx);
 }
 
+/* A path that replied and then goes dark stops after 12 silent hops with
+ * reason=dead_gap, same rule as icmp/paris and dublin. */
+static void test_udp_dead_gap_stops_trace(void)
+{
+    printf("test_udp_dead_gap_stops_trace:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("UG", "192.0.2.78");
+    udp_tr_on_job(&ctx, &r);
+    struct udp_trace_job *j = ujob(st, "UG");
+    uint8_t pkt[64];
+    uint32_t n = make_reply_v4(pkt, "10.1.1.1", "192.0.2.78", ICMP_TYPE_TIME_EXCEEDED, 0,
+                               j->src_port, UDP_TR_BASE_DST_PORT + 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(ujob(st, "UG") && ujob(st, "UG")->cur_hop == 2, "udp dead gap: hop 1 answered, now probing hop 2");
+
+    for (int i = 0; i < 11; i++) udp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(ujob(st, "UG") != NULL, "udp dead gap: 11 silent hops do not stop the trace");
+    udp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(ujob(st, "UG") == NULL, "udp dead gap: 12 silent hops stop the trace");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"dead_gap\"") == 1, "udp dead gap: complete reason=dead_gap");
+    udp_tr_shutdown(&ctx);
+}
+
 #include "priv_protocol.h"
 /* Review H9: v6 UDP trace hop address from the worker's synthetic header. */
 static void test_ipv6_hop_address_udp(void)
@@ -468,6 +493,7 @@ int main(void)
     test_wrong_icmp_type_rejected();
     test_concurrent_jobs_demux();
     test_unreachable_ends_udp_trace();
+    test_udp_dead_gap_stops_trace();
     test_ipv6_hop_address_udp();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
