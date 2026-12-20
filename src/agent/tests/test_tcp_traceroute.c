@@ -22,6 +22,7 @@
 #define PS_TCP_TRACEROUTE_TESTING 1
 
 /* Pull in the implementation */
+#include <net/if.h>
 #include "../src/modules/tcp_traceroute.c"
 
 /* ------------------------------------------------------------------ */
@@ -559,6 +560,100 @@ static void test_tcp_failed_start_completes(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* ---- Receiving SYN-ACK/RST through pcap (BSD/macOS raw sockets never see TCP) ---- */
+
+static void test_strip_link_header(void)
+{
+    printf("test_strip_link_header:\n");
+    uint8_t ip[24]; memset(ip, 0, sizeof(ip)); ip[0] = 0x45; ip[9] = IPPROTO_TCP;
+    uint8_t eth[14 + 24]; memset(eth, 0, sizeof(eth));
+    eth[12] = 0x08; eth[13] = 0x00; memcpy(eth + 14, ip, sizeof(ip));
+    uint8_t nul[4 + 24]; memset(nul, 0, sizeof(nul));
+    nul[0] = 2; memcpy(nul + 4, ip, sizeof(ip));          /* DLT_NULL: AF_INET host order */
+    uint32_t off = 99;
+    CHECK(tcp_strip_link(eth, sizeof(eth), &off) == 1 && off == 14, "link: ethernet header is 14 bytes");
+    CHECK(tcp_strip_link(nul, sizeof(nul), &off) == 1 && off == 4, "link: loopback header is 4 bytes");
+    CHECK(tcp_strip_link(ip, sizeof(ip), &off) == 1 && off == 0, "link: bare IPv4 has no header");
+    uint8_t junk[40]; memset(junk, 0xff, sizeof(junk));
+    CHECK(tcp_strip_link(junk, sizeof(junk), &off) == 0, "link: garbage rejected");
+    CHECK(tcp_strip_link(ip, 3, &off) == 0, "link: too short rejected");
+}
+
+static void test_iface_for_src4(void)
+{
+    printf("test_iface_for_src4:\n");
+    struct in_addr lo; inet_pton(AF_INET, "127.0.0.1", &lo);
+    char name[32] = {0};
+    CHECK(tcp_iface_for_src4(&lo, name, sizeof(name)) == 0 && name[0] != '\0',
+          "iface: loopback address maps to an interface");
+    CHECK(if_nametoindex(name) != 0, "iface: the returned name is a real interface");
+    struct in_addr none; inet_pton(AF_INET, "203.0.113.200", &none);
+    CHECK(tcp_iface_for_src4(&none, name, sizeof(name)) != 0, "iface: unassigned address -> error");
+}
+
+#ifdef PS_TCP_RX_VIA_PCAP
+static int g_open_n, g_close_n, g_open_handle = 41;
+static char g_open_iface[32], g_open_filter[512];
+static int t_open_pcap(ps_module_ctx_t *c, const char *iface, const char *f, uint32_t snap)
+{
+    (void)c; (void)snap;
+    g_open_n++;
+    snprintf(g_open_iface, sizeof(g_open_iface), "%s", iface);
+    snprintf(g_open_filter, sizeof(g_open_filter), "%s", f);
+    return g_open_handle;
+}
+static int t_close_pcap(ps_module_ctx_t *c, int h) { (void)c; (void)h; g_close_n++; return 0; }
+
+static void test_pcap_receive_path(void)
+{
+    printf("test_pcap_receive_path:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    ctx.open_pcap = t_open_pcap; ctx.close_pcap = t_close_pcap;
+    g_tpub_n = g_thandle = 0; g_open_n = g_close_n = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "P1");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    CHECK(g_open_n == 1, "pcap: first job opens one capture handle");
+    CHECK(strstr(g_open_filter, "tcp") && strstr(g_open_filter, "tcp-syn") && strstr(g_open_filter, "tcp-rst"),
+          "pcap: filter selects SYN/RST segments");
+    char range[48]; snprintf(range, sizeof(range), "%d-%d", TCP_TR_BASE_SRC_PORT, TCP_TR_BASE_SRC_PORT + TCP_TR_MAX_JOBS - 1);
+    CHECK(strstr(g_open_filter, range) != NULL, "pcap: filter limited to our source-port range");
+    CHECK(g_open_iface[0] != '\0', "pcap: opened on the egress interface");
+
+    snprintf(r.job_id, sizeof(r.job_id), "P2");
+    tcp_tr_on_job(&ctx, &r);
+    CHECK(g_open_n == 1, "pcap: a second job on the same interface shares the handle");
+
+    /* A SYN-ACK for hop 1 (ack = 2) arriving as a loopback-framed pcap packet. */
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint8_t ip[40]; uint32_t n = mk_tcp_reply(ip, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    uint8_t fr[64]; memset(fr, 0, sizeof(fr)); fr[0] = 2; memcpy(fr + 4, ip, n);
+
+    tcp_tr_on_packet(&ctx, fr, 4 + n, 0, g_open_handle + 1);
+    CHECK(st->jobs[0].active, "pcap: packet from another capture handle ignored");
+    tcp_tr_on_packet(&ctx, fr, 4 + n, 0, g_open_handle);
+    CHECK(!st->jobs[0].active, "pcap: SYN-ACK on our handle completes the job");
+    int reached = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"job_id\":\"P1\"") &&
+            strstr(g_tpub[i].json, "\"reached_destination\":true")) reached = 1;
+    CHECK(reached, "pcap: reached_destination true");
+
+    tcp_tr_shutdown(&ctx);
+    CHECK(g_close_n == 1, "pcap: shutdown closes the capture handle");
+}
+#endif
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -574,6 +669,11 @@ int main(void)
     test_synack_validation();
     test_tcp_unreachable_ends_trace();
     test_tcp_dead_gap_stops_trace();
+    test_strip_link_header();
+    test_iface_for_src4();
+#ifdef PS_TCP_RX_VIA_PCAP
+    test_pcap_receive_path();
+#endif
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
