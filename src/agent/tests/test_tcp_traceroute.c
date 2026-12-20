@@ -654,9 +654,49 @@ static void test_pcap_receive_path(void)
 }
 #endif
 
+
+static int t_fail_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return -1; }
+
+static void test_tcp_failed_start_causes(void)
+{
+    printf("test_tcp_failed_start_causes:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "DNS");
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");
+    snprintf(r.destination, sizeof(r.destination), "%s", longname);
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    CHECK(tcp_tr_on_job(&ctx, &r) == -1, "tcp dns: returns -1");
+    int dns = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"error\":\"dns_failed\"")) dns = 1;
+    CHECK(dns, "tcp dns: error=dns_failed");
+    tcp_tr_shutdown(&ctx);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_fail_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    snprintf(r.job_id, sizeof(r.job_id), "SOCK");
+    snprintf(r.destination, sizeof(r.destination), "192.0.2.73");
+    CHECK(tcp_tr_on_job(&ctx, &r) == -1, "tcp sock: returns -1");
+    int sk = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"error\":\"no_socket\"")) sk = 1;
+    CHECK(sk, "tcp sock: error=no_socket");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
+    test_tcp_failed_start_causes();
     test_tcp_failed_start_completes();
 
     test_tcp_checksum();

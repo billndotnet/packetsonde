@@ -277,9 +277,34 @@ static void test_failed_start_completes_dublin(void)
     dublin_shutdown(&ctx);
 }
 
+
+static int fail_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return -1; }
+
+static void test_failed_start_causes_dublin(void)
+{
+    printf("test_failed_start_causes_dublin:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");
+    struct ps_job d = dreq("DNS", longname);
+    CHECK(dublin_on_job(&ctx, &d) == -1, "dublin dns: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"dns_failed\"") == 1, "dublin dns: error=dns_failed");
+    CHECK(count_pub("dublin.complete", "\"error\":\"dns_failed\"") == 1, "dublin dns: dublin.complete too");
+    dublin_shutdown(&ctx);
+
+    fake_ctx_init(&ctx); ctx.create_raw_socket = fail_create_raw;
+    dublin_init(&ctx);
+    struct ps_job s = dreq("SOCK", "192.0.2.72");
+    CHECK(dublin_on_job(&ctx, &s) == -1, "dublin sock: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"no_socket\"") == 1, "dublin sock: error=no_socket");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
+    test_failed_start_causes_dublin();
     test_failed_start_completes_dublin();
     test_flow_constant_across_ttls();
     test_concurrent_demux();

@@ -524,9 +524,33 @@ static void test_failed_start_long_destination(void)
     udp_tr_shutdown(&ctx);
 }
 
+
+static int fail_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return -1; }
+
+static void test_failed_start_causes_udp(void)
+{
+    printf("test_failed_start_causes_udp:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");
+    struct ps_job d = ujobreq("DNS", longname);
+    CHECK(udp_tr_on_job(&ctx, &d) == -1, "udp dns: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"dns_failed\"") == 1, "udp dns: error=dns_failed");
+    udp_tr_shutdown(&ctx);
+
+    fake_ctx_init(&ctx); ctx.create_raw_socket = fail_create_raw;
+    udp_tr_init(&ctx);
+    struct ps_job s = ujobreq("SOCK", "192.0.2.71");
+    CHECK(udp_tr_on_job(&ctx, &s) == -1, "udp sock: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"no_socket\"") == 1, "udp sock: error=no_socket");
+    udp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_udp_traceroute ===\n");
+    test_failed_start_causes_udp();
     test_failed_start_completes_udp();
     test_failed_start_long_destination();
 
