@@ -93,7 +93,12 @@ void ps_module_registry_dispatch_packet(struct ps_module_registry *reg,
     for (int i = 0; i < reg->count; i++) {
         struct ps_module_instance *inst = &reg->instances[i];
         if (!inst->enabled) continue;
-        if (!(inst->module->flags & PS_MOD_PASSIVE)) continue;
+        /* Passive modules observe the shared capture. An active module that
+         * owns its own pcap handle (NEEDS_PCAP, e.g. tcp_traceroute reading
+         * SYN-ACK/RST on platforms whose raw sockets never see TCP) gets the
+         * packets too, and filters by handle_id. It stays ACTIVE so passive
+         * enable/disable controls do not toggle it. */
+        if (!(inst->module->flags & (PS_MOD_PASSIVE | PS_MOD_NEEDS_PCAP))) continue;
         if (!inst->module->on_packet) continue;
 
         inst->module->on_packet(&inst->ctx, pkt, len, ts_usec, handle_id);

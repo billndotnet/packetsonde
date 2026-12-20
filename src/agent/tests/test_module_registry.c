@@ -130,6 +130,40 @@ static void test_passive_list_json(void)
     printf("  PASS: passive list json bounded\n");
 }
 
+static int pcap_pkts, passive_pkts, active_only_pkts;
+static void cap_on_packet(struct ps_module_ctx *c, const uint8_t *p, uint32_t n, uint64_t t, int h)
+{ (void)c; (void)p; (void)n; (void)t; (void)h; pcap_pkts++; }
+static void passive_on_packet(struct ps_module_ctx *c, const uint8_t *p, uint32_t n, uint64_t t, int h)
+{ (void)c; (void)p; (void)n; (void)t; (void)h; passive_pkts++; }
+static void active_on_packet(struct ps_module_ctx *c, const uint8_t *p, uint32_t n, uint64_t t, int h)
+{ (void)c; (void)p; (void)n; (void)t; (void)h; active_only_pkts++; }
+
+/* An active module that owns a pcap handle (NEEDS_PCAP) must receive captured
+ * packets without being PASSIVE: PASSIVE modules are toggled by
+ * discovery.control enable_all/disable_all, which must not switch off an
+ * active traceroute. An active module with no pcap need must still get none. */
+static void test_dispatch_to_needs_pcap(void)
+{
+    static ps_module_t cap_mod = { .name = "cap_mod", .flags = PS_MOD_ACTIVE | PS_MOD_NEEDS_PCAP };
+    static ps_module_t pas_mod = { .name = "pas_mod", .flags = PS_MOD_PASSIVE };
+    static ps_module_t act_mod = { .name = "act_mod", .flags = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW };
+    cap_mod.on_packet = cap_on_packet;
+    pas_mod.on_packet = passive_on_packet;
+    act_mod.on_packet = active_on_packet;
+    struct ps_module_registry reg;
+    ps_module_registry_init(&reg);
+    ps_module_registry_add(&reg, &cap_mod);
+    ps_module_registry_add(&reg, &pas_mod);
+    ps_module_registry_add(&reg, &act_mod);
+    pcap_pkts = passive_pkts = active_only_pkts = 0;
+    uint8_t pkt[4] = {0};
+    ps_module_registry_dispatch_packet(&reg, pkt, sizeof(pkt), 1, 0);
+    assert(pcap_pkts == 1);
+    assert(passive_pkts == 1);
+    assert(active_only_pkts == 0);
+    printf("  PASS: dispatch reaches NEEDS_PCAP modules, not other active modules\n");
+}
+
 int main(void)
 {
     printf("test_module_registry:\n");
@@ -137,6 +171,7 @@ int main(void)
     test_lifecycle();
     test_tick_all();
     test_passive_list_json();
+    test_dispatch_to_needs_pcap();
     printf("All tests passed.\n");
     return 0;
 }
