@@ -22,6 +22,7 @@
 #include "json.h"
 #include "ipc_server.h"
 #include "module.h"
+#include "modules/traceroute_fail.h"
 #include "host_table.h"
 #include "obs_queue.h"
 #include "obs_dedupe.h"
@@ -373,6 +374,14 @@ static void ps_sweep_drain(void)
 /* IPC frame handler                                                    */
 /* ------------------------------------------------------------------ */
 
+/* End a traceroute.request that cannot run: tell the client why. */
+static void traceroute_request_failed(const struct ps_job *job, const char *error)
+{
+    char buf[PS_TR_FAILURE_BUF];
+    int n = ps_tr_build_failure(buf, sizeof(buf), job->job_id, job->destination, error);
+    if (n > 0) ps_ipc_server_broadcast(&g_ipc, "traceroute.complete", buf, (uint32_t)n);
+}
+
 static void on_ipc_frame(int client_fd, const char *channel,
                           const char *payload, uint32_t payload_len,
                           void *userdata)
@@ -440,9 +449,31 @@ static void on_ipc_frame(int client_fd, const char *channel,
             job.af = 4;
         }
 
+        /* Answer every request that cannot run with a failure completion, so a
+         * client never waits forever on a job nobody will start. */
         if (job.job_id[0] == '\0' || job.destination[0] == '\0') {
             ps_warn("main: traceroute.request missing job_id or destination");
+            if (job.job_id[0] != '\0') traceroute_request_failed(&job, "missing_destination");
             return;
+        }
+
+        const char *want_module = ps_tr_method_module(job.method);
+        if (!want_module) {
+            ps_warn("main: traceroute.request '%s' has unknown method '%s'", job.job_id, job.method);
+            traceroute_request_failed(&job, "unknown_method");
+            return;
+        }
+        {
+            int available = 0;
+            for (int i = 0; i < g_registry.count; i++)
+                if (g_registry.instances[i].enabled &&
+                    strcmp(g_registry.instances[i].module->name, want_module) == 0) { available = 1; break; }
+            if (!available) {
+                ps_warn("main: traceroute.request '%s': module '%s' for method '%s' is not running",
+                        job.job_id, want_module, job.method);
+                traceroute_request_failed(&job, "method_unavailable");
+                return;
+            }
         }
 
         ps_info("main: dispatching traceroute job '%s' to '%s' via '%s'",

@@ -1,4 +1,5 @@
 #include "psctl_commands.h"
+#include "psctl_trace.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -231,6 +232,7 @@ struct trace_ctx {
     enum psctl_fmt fmt;
     int            done;
     int            hop_count;
+    int            failed;      /* completion carried reason=error */
 };
 
 static void trace_frame_cb(const char *channel, const char *payload, void *ud)
@@ -288,7 +290,15 @@ static void trace_frame_cb(const char *channel, const char *payload, void *ud)
         if (ctx->fmt == PSCTL_FMT_JSON) {
             printf("%s\n", payload);
         } else if (ctx->fmt == PSCTL_FMT_TEXT) {
-            printf("Trace complete (%d hops)\n", ctx->hop_count);
+            char err[64];
+            if (psctl_trace_error(payload, err, sizeof(err)))
+                printf("Trace failed: %s\n", err);
+            else
+                printf("Trace complete (%d hops)\n", ctx->hop_count);
+        }
+        {
+            char err[64];
+            if (psctl_trace_error(payload, err, sizeof(err))) ctx->failed = 1;
         }
         ctx->done = 1;
     }
@@ -324,7 +334,7 @@ int psctl_cmd_trace(struct psctl_conn *conn, int argc, char **argv, enum psctl_f
         return -1;
     }
 
-    struct trace_ctx ctx = { job_id, fmt, 0, 0 };
+    struct trace_ctx ctx = { job_id, fmt, 0, 0, 0 };
     char ch[CHAN_SZ], pl[PAYL_SZ];
     int deadline_ms = 30000;
     while (!ctx.done && deadline_ms > 0) {
@@ -336,7 +346,7 @@ int psctl_cmd_trace(struct psctl_conn *conn, int argc, char **argv, enum psctl_f
     if (!ctx.done && fmt == PSCTL_FMT_TEXT) {
         printf("Trace timed out\n");
     }
-    return 0;
+    return ctx.failed ? -1 : 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -368,7 +378,7 @@ int psctl_cmd_ping(struct psctl_conn *conn, int argc, char **argv, enum psctl_fm
         return -1;
     }
 
-    struct trace_ctx ctx = { job_id, fmt, 0, 0 };
+    struct trace_ctx ctx = { job_id, fmt, 0, 0, 0 };
     char ch[CHAN_SZ], pl[PAYL_SZ];
     int deadline_ms = 5000;
     while (!ctx.done && deadline_ms > 0) {
