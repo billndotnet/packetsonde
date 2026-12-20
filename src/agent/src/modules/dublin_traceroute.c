@@ -76,6 +76,15 @@ struct dublin_flow {
     int      hop_count;
     int      reached;           /* destination responded (port unreachable) */
     int      unreach;           /* got another ICMP unreachable: this flow's path ends */
+
+    /* The probe for the hop in flight. Every unfinished flow is probed at the
+     * same time; the hop closes when all have answered or the window ends. */
+    uint64_t sent_usec;         /* when this flow's probe for the current hop went out */
+    int      pending;           /* probed at the current hop (owes a hop frame) */
+    int      answered;          /* a reply for the current hop has arrived */
+    int      kind;              /* reply: 0 time-exceeded, 1 destination (port unreachable), 2 other unreachable */
+    double   rtt_ms;
+    char     addr[64];          /* replying router */
 };
 
 struct dublin_trace_job {
@@ -95,14 +104,9 @@ struct dublin_trace_job {
     struct dublin_flow flows[DUBLIN_MAX_FLOWS];
 
     int      cur_hop;           /* 1-based TTL currently being probed */
-    int      cur_flow;          /* which flow is being probed at cur_hop */
     int      any_reply_seen;    /* the path has started responding (arm the dead-gap early-stop) */
     int      consec_dead_hops;  /* consecutive hops where no flow replied (early-stop when >= MAX_DEAD_GAP) */
-    uint64_t probe_sent_usec;
-    int      probe_replied;
-    double   probe_rtt_ms;
-    char     reply_addr[64];
-    int      reply_is_dest;     /* ICMP port unreachable = destination reached */
+    uint64_t hop_sent_usec;     /* when the current hop's probes went out (all flows at once) */
 };
 
 struct dublin_state {
@@ -571,144 +575,103 @@ static struct dublin_trace_job *find_free_dublin_job(struct dublin_state *st)
 /*
  * Send a single probe for (cur_hop, cur_flow).
  */
-static void dublin_send_probe(ps_module_ctx_t *ctx, struct dublin_state *st,
-                               struct dublin_trace_job *job)
+/* Probe the current hop on every flow that has not finished, all at once. */
+static void dublin_send_hop(ps_module_ctx_t *ctx, struct dublin_state *st,
+                            struct dublin_trace_job *job)
 {
     uint8_t buf[64];
-    int flow = job->cur_flow;
-    int hop  = job->cur_hop;
+    const int hop = job->cur_hop;
+    const uint64_t now = ps_platform_now_usec();
 
-    uint32_t pkt_len = build_dublin_udpv4_probe(
-        buf, sizeof(buf),
-        (uint8_t)hop,
-        (const struct sockaddr_in *)&job->dest_sa,
-        hop,
-        job->flows[flow].src_port,
-        (uint16_t)flow,
-        dublin_ip_id(job->job_index, hop));
+    for (int f = 0; f < job->flow_count; f++) {
+        struct dublin_flow *fl = &job->flows[f];
+        fl->pending = 0; fl->answered = 0; fl->kind = 0; fl->rtt_ms = 0.0; fl->addr[0] = '\0';
+        if (fl->reached || fl->unreach) continue;    /* finished flows are no longer probed */
 
-    if (pkt_len == 0) {
-        ps_warn("dublin_traceroute: failed to build probe for job '%s' flow %d hop %d",
-                job->job_id, flow, hop);
-        /* Skip this probe — treat as timeout */
-        job->probe_sent_usec = ps_platform_now_usec();
-        job->probe_replied   = 0;
+        fl->pending   = 1;
+        fl->sent_usec = now;
+        uint32_t pkt_len = build_dublin_udpv4_probe(
+            buf, sizeof(buf), (uint8_t)hop,
+            (const struct sockaddr_in *)&job->dest_sa,
+            hop, fl->src_port, (uint16_t)f,
+            dublin_ip_id(job->job_index, hop));
+        if (pkt_len == 0) {
+            ps_warn("dublin_traceroute: failed to build probe for job '%s' flow %d hop %d",
+                    job->job_id, f, hop);
+            continue;                                 /* stays pending: it times out */
+        }
+        ctx->send_raw(ctx, st->send_sock4, (uint8_t)hop,
+                      (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+    }
+    job->hop_sent_usec = now;
+    ps_debug("dublin_traceroute: sent hop %d on %d flows for job '%s'",
+             hop, job->flow_count, job->job_id);
+}
+
+/* The hop is over (every flow answered, or the window expired): publish one
+ * frame per probed flow in flow order, then advance, or finish the job. */
+static void dublin_finish_hop(ps_module_ctx_t *ctx, struct dublin_state *st,
+                              struct dublin_trace_job *job)
+{
+    const int hop = job->cur_hop;
+    int hop_had_reply = 0;
+
+    for (int f = 0; f < job->flow_count; f++) {
+        struct dublin_flow *fl = &job->flows[f];
+        if (!fl->pending) continue;
+        const int replied = fl->answered;
+
+        if (hop - 1 < 64) {
+            if (replied) {
+                strncpy(fl->hop_ips[hop - 1], fl->addr, 45);
+                fl->hop_ips[hop - 1][45] = '\0';
+            } else {
+                strncpy(fl->hop_ips[hop - 1], "timeout", 45);
+            }
+            if (hop > fl->hop_count) fl->hop_count = hop;
+        }
+        if (replied) {
+            hop_had_reply = 1;
+            /* Port unreachable = destination reached for this flow; any other
+             * unreachable ends this flow's path (reached if the destination
+             * itself sent it). */
+            if (fl->kind == 1) {
+                fl->reached = 1;
+            } else if (fl->kind == 2) {
+                if (strcmp(fl->addr, job->dest_addr_str) == 0) fl->reached = 1;
+                else                                           fl->unreach = 1;
+            }
+        }
+
+        char hostname[NI_MAXHOST] = {0};
+        if (replied) dublin_resolve_hostname(fl->addr, hostname, sizeof(hostname));
+        dublin_publish_hop(ctx, job, hop, f, replied ? fl->addr : NULL, hostname,
+                           fl->rtt_ms, replied, !replied);
+        fl->pending = 0;
+    }
+
+    /* Early-stop: once the path has started responding, N consecutive hops where
+     * no flow replied means the tail is filtered/dead -- stop instead of probing
+     * to max_hops. */
+    if (hop_had_reply) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
+    else if (job->any_reply_seen) { job->consec_dead_hops++; }
+
+    int all_flows_done = 1;
+    for (int f = 0; f < job->flow_count; f++)
+        if (!job->flows[f].reached && !job->flows[f].unreach) { all_flows_done = 0; break; }
+
+    job->cur_hop++;
+    if (all_flows_done || job->cur_hop > job->max_hops ||
+        job->consec_dead_hops >= DUBLIN_MAX_DEAD_GAP) {
+        ps_info("dublin_traceroute: job '%s' complete at hop %d (%d unique paths)",
+                job->job_id, hop, job->flow_count);
+        dublin_publish_complete(ctx, job);
+        memset(job, 0, sizeof(*job));
         return;
     }
-
-    ctx->send_raw(ctx, st->send_sock4, (uint8_t)hop,
-                  (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
-
-    job->probe_sent_usec = ps_platform_now_usec();
-    job->probe_replied   = 0;
-    job->probe_rtt_ms    = 0.0;
-    job->reply_addr[0]   = '\0';
-    job->reply_is_dest   = 0;
-
-    ps_debug("dublin_traceroute: sent probe job='%s' flow=%d hop=%d src_port=%u dst_port=%u",
-             job->job_id, flow, hop,
-             job->flows[flow].src_port,
-             DUBLIN_BASE_DST_PORT);
+    dublin_send_hop(ctx, st, job);
 }
 
-/*
- * Finish the current (cur_hop, cur_flow) result, record it, publish the hop,
- * then advance to the next flow (or next hop if all flows done).
- */
-static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
-                             struct dublin_trace_job *job,
-                             const char *hop_addr, int replied, int is_filtered)
-{
-    int flow = job->cur_flow;
-    int hop  = job->cur_hop;
-
-    /* Record hop IP for this flow */
-    if (hop - 1 < 64) {
-        if (hop_addr && hop_addr[0] && !is_filtered) {
-            strncpy(job->flows[flow].hop_ips[hop - 1], hop_addr, 45);
-            job->flows[flow].hop_ips[hop - 1][45] = '\0';
-        } else {
-            strncpy(job->flows[flow].hop_ips[hop - 1], "timeout", 45);
-        }
-        if (hop > job->flows[flow].hop_count)
-            job->flows[flow].hop_count = hop;
-    }
-
-    /* Mark reached if destination responded */
-    if (job->reply_is_dest || (!is_filtered && !replied)) {
-        /* reply_is_dest set in on_response */
-    }
-
-    /* Resolve hostname (skip for timeouts) */
-    char hostname[NI_MAXHOST] = {0};
-    if (!is_filtered && hop_addr && hop_addr[0]) {
-        dublin_resolve_hostname(hop_addr, hostname, sizeof(hostname));
-    }
-
-    /* Publish hop */
-    dublin_publish_hop(ctx, job, hop, flow,
-                       hop_addr, hostname,
-                       job->probe_rtt_ms, replied, is_filtered);
-
-    /* Check if all flows done at this hop, or job complete. A flow is done
-     * once it reached the destination or hit an ICMP unreachable. */
-    int all_flows_reached = 1;
-    for (int f = 0; f < job->flow_count; f++) {
-        if (!job->flows[f].reached && !job->flows[f].unreach) { all_flows_reached = 0; break; }
-    }
-
-    /* Advance to the next flow that still needs probing (finished flows are
-     * no longer probed at higher TTLs). */
-    job->cur_flow++;
-    while (job->cur_flow < job->flow_count &&
-           (job->flows[job->cur_flow].reached || job->flows[job->cur_flow].unreach))
-        job->cur_flow++;
-
-    if (job->cur_flow >= job->flow_count) {
-        /* Early-stop: track whether ANY flow replied at the hop we just finished. Once the path has started
-         * responding, N consecutive all-timeout hops means the tail is filtered/dead -- stop instead of
-         * probing to max_hops (the main wall-time win on firewalled destinations). */
-        int hop_had_reply = 0;
-        for (int f = 0; f < job->flow_count; f++) {
-            if (hop - 1 < 64 && job->flows[f].hop_ips[hop - 1][0] &&
-                strcmp(job->flows[f].hop_ips[hop - 1], "timeout") != 0) { hop_had_reply = 1; break; }
-        }
-        if (hop_had_reply) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
-        else if (job->any_reply_seen) { job->consec_dead_hops++; }
-
-        /* All flows probed at this hop — advance hop, first unfinished flow */
-        job->cur_hop++;
-        job->cur_flow = 0;
-        while (job->cur_flow < job->flow_count &&
-               (job->flows[job->cur_flow].reached || job->flows[job->cur_flow].unreach))
-            job->cur_flow++;
-
-        if (all_flows_reached || job->cur_hop > job->max_hops ||
-            job->consec_dead_hops >= DUBLIN_MAX_DEAD_GAP) {
-            /* Done */
-            ps_info("dublin_traceroute: job '%s' complete at hop %d (%d unique paths)",
-                    job->job_id, hop, job->flow_count);
-            dublin_publish_complete(ctx, job);
-            memset(job, 0, sizeof(*job));
-            return;
-        }
-    } else {
-        /* More flows at this hop — check if already done */
-        if (all_flows_reached) {
-            /* All flows reached destination — wrap up */
-            ps_info("dublin_traceroute: job '%s' all flows reached destination", job->job_id);
-            dublin_publish_complete(ctx, job);
-            memset(job, 0, sizeof(*job));
-            return;
-        }
-    }
-
-    /* Send next probe */
-    dublin_send_probe(ctx, st, job);
-}
-
-/* ------------------------------------------------------------------ */
-/* Module callbacks                                                     */
 /* ------------------------------------------------------------------ */
 
 static int dublin_init(ps_module_ctx_t *ctx)
@@ -828,7 +791,6 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (tj->max_hops > DUBLIN_MAX_HOPS) tj->max_hops = DUBLIN_MAX_HOPS;
     tj->job_index  = (int)(tj - st->jobs);
     tj->cur_hop    = 1;
-    tj->cur_flow   = 0;
     tj->flow_count = DUBLIN_DEFAULT_FLOWS;
     tj->random_ports = 0;
     tj->active     = 1;
@@ -848,7 +810,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
             tj->job_id, tj->destination, tj->dest_addr_str,
             tj->max_hops, tj->flow_count, tj->random_ports);
 
-    dublin_send_probe(ctx, st, tj);
+    dublin_send_hop(ctx, st, tj);
     return 0;
 }
 
@@ -868,53 +830,47 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (pr.dst_port != DUBLIN_BASE_DST_PORT) return;
 
-    /* Find the job: (src_port of its current flow, quoted destination, and
-     * either the quoted payload or the quoted IP ID naming the probe in flight). */
+    /* Find the probe: (source port of its flow, quoted destination, and either
+     * the quoted payload or the quoted IP ID naming the hop in flight). */
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
         if (!tj->active) continue;
         if (tj->af != AF_INET) continue;
-        if (tj->probe_replied) continue;  /* already handled */
-        if (tj->cur_flow >= tj->flow_count) continue;
-
-        /* Match src_port against current flow */
-        if (pr.src_port != tj->flows[tj->cur_flow].src_port) continue;
         if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
-        /* Attribute the reply to the probe in flight. Either proof is enough:
-         *   - the quoted payload (flow, hop) names this probe, or
-         *   - the quoted IP ID is non-zero and equals (job, TTL).
-         * A zero IP ID means a translator (464XLAT / NAT64, e.g. a carrier's
-         * 192.0.0.1) rewrote it; with no payload to check either, accept on
-         * ports + destination, since one probe per job is in flight. A payload
-         * that names a different probe, with no valid ID, is a stale reply. */
-        const int payload_ok = pr.has_payload &&
-                               pr.payload_flow == (uint16_t)tj->cur_flow &&
-                               pr.payload_hop  == (uint16_t)tj->cur_hop;
-        const int id_ok      = pr.inner_ip_id != 0 &&
-                               pr.inner_ip_id == dublin_ip_id(tj->job_index, tj->cur_hop);
-        const int untagged   = !pr.has_payload && pr.inner_ip_id == 0;
-        if (!payload_ok && !id_ok && !untagged) continue;
 
-        uint64_t now = ps_platform_now_usec();
-        tj->probe_replied = 1;
-        tj->probe_rtt_ms  = (double)(now - tj->probe_sent_usec) / 1000.0;
-        strncpy(tj->reply_addr, pr.src_addr, sizeof(tj->reply_addr) - 1);
+        for (int f = 0; f < tj->flow_count; f++) {
+            struct dublin_flow *fl = &tj->flows[f];
+            if (!fl->pending || fl->answered) continue;      /* not awaiting an answer */
+            if (pr.src_port != fl->src_port) continue;
 
-        /* Port Unreachable = destination reached for this flow; any other
-         * unreachable ends this flow's path (reached if the destination
-         * itself sent it). */
-        if (!pr.is_time_exceeded && !pr.is_unreach_other) {
-            tj->reply_is_dest = 1;
-            tj->flows[tj->cur_flow].reached = 1;
-        } else if (pr.is_unreach_other) {
-            if (strcmp(pr.src_addr, tj->dest_addr_str) == 0)
-                tj->flows[tj->cur_flow].reached = 1;
-            else
-                tj->flows[tj->cur_flow].unreach = 1;
+            /* Attribute the reply to this flow's probe at the hop in flight.
+             * Either proof is enough:
+             *   - the quoted payload (flow, hop) names this probe, or
+             *   - the quoted IP ID is non-zero and equals (job, TTL).
+             * A zero IP ID means a translator (464XLAT / NAT64, e.g. a carrier's
+             * 192.0.0.1) rewrote it; with no payload to check either, accept on
+             * ports + destination: each flow has one probe in flight. A payload
+             * that names a different probe, with no valid ID, is a stale reply. */
+            const int payload_ok = pr.has_payload &&
+                                   pr.payload_flow == (uint16_t)f &&
+                                   pr.payload_hop  == (uint16_t)tj->cur_hop;
+            const int id_ok      = pr.inner_ip_id != 0 &&
+                                   pr.inner_ip_id == dublin_ip_id(tj->job_index, tj->cur_hop);
+            const int untagged   = !pr.has_payload && pr.inner_ip_id == 0;
+            if (!payload_ok && !id_ok && !untagged) continue;
+
+            fl->answered = 1;
+            fl->rtt_ms   = (double)(ps_platform_now_usec() - fl->sent_usec) / 1000.0;
+            strncpy(fl->addr, pr.src_addr, sizeof(fl->addr) - 1);
+            fl->addr[sizeof(fl->addr) - 1] = '\0';
+            fl->kind = pr.is_time_exceeded ? 0 : (pr.is_unreach_other ? 2 : 1);
+
+            /* The hop closes the moment the last outstanding flow answers. */
+            for (int g = 0; g < tj->flow_count; g++)
+                if (tj->flows[g].pending && !tj->flows[g].answered) return;
+            dublin_finish_hop(ctx, st, tj);
+            return;
         }
-
-        dublin_advance(ctx, st, tj, pr.src_addr, 1, 0);
-        break;
     }
 }
 
@@ -926,19 +882,16 @@ static void dublin_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
         if (!tj->active) continue;
-        if (tj->probe_replied) continue;
-        if (tj->probe_sent_usec == 0) continue;
+        if (tj->hop_sent_usec == 0) continue;
 
-        if ((now_usec - tj->probe_sent_usec) >= DUBLIN_TIMEOUT_USEC) {
-            ps_debug("dublin_traceroute: flow %d hop %d timed out for job '%s'",
-                     tj->cur_flow, tj->cur_hop, tj->job_id);
-            dublin_advance(ctx, st, tj, NULL, 0, 1 /* filtered */);
+        if ((now_usec - tj->hop_sent_usec) >= DUBLIN_TIMEOUT_USEC) {
+            ps_debug("dublin_traceroute: hop %d window expired for job '%s'",
+                     tj->cur_hop, tj->job_id);
+            dublin_finish_hop(ctx, st, tj);
         }
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* Module definition                                                    */
 /* ------------------------------------------------------------------ */
 
 #ifndef PS_DUBLIN_TRACEROUTE_TESTING
