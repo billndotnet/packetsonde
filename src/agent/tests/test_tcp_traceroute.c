@@ -23,6 +23,7 @@
 
 /* Pull in the implementation */
 #include <net/if.h>
+#include <sys/time.h>
 #include "../src/modules/tcp_traceroute.c"
 
 /* ------------------------------------------------------------------ */
@@ -622,7 +623,7 @@ static void test_pcap_receive_path(void)
     r.max_hops = 30; r.af = 4; r.tcp_port = 443;
     tcp_tr_on_job(&ctx, &r);
     CHECK(g_open_n == 1, "pcap: first job opens one capture handle");
-    CHECK(strstr(g_open_filter, "tcp") && strstr(g_open_filter, "tcp-syn") && strstr(g_open_filter, "tcp-rst"),
+    CHECK(strncmp(g_open_filter, "tcp and ", 8) == 0 && strstr(g_open_filter, "tcp-syn") && strstr(g_open_filter, "tcp-rst"),
           "pcap: filter selects SYN/RST segments");
     char range[48]; snprintf(range, sizeof(range), "%d-%d", TCP_TR_BASE_SRC_PORT, TCP_TR_BASE_SRC_PORT + TCP_TR_MAX_JOBS - 1);
     CHECK(strstr(g_open_filter, range) != NULL, "pcap: filter limited to our source-port range");
@@ -651,6 +652,77 @@ static void test_pcap_receive_path(void)
 
     tcp_tr_shutdown(&ctx);
     CHECK(g_close_n == 1, "pcap: shutdown closes the capture handle");
+}
+
+/* Capture delay must not inflate the destination hop's RTT: the packet's own
+ * timestamp says how stale it is by the time on_packet sees it. */
+static double last_hop_rtt(const char *job)
+{
+    for (int i = g_tpub_n - 1; i >= 0; i--) {
+        if (strcmp(g_tpub[i].ch, "traceroute.hop") != 0 || !strstr(g_tpub[i].json, job)) continue;
+        const char *p = strstr(g_tpub[i].json, "\"rtts\":[");
+        if (p) return strtod(p + 8, NULL);
+    }
+    return -1.0;
+}
+
+static void test_pcap_variants(void)
+{
+    printf("test_pcap_variants:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    ctx.open_pcap = t_open_pcap; ctx.close_pcap = t_close_pcap;
+    g_tpub_n = g_thandle = 0; g_open_n = g_close_n = 0;
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+
+    /* Ethernet-framed SYN-ACK with IP options (header length 24). */
+    snprintf(r.job_id, sizeof(r.job_id), "V1");
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint8_t plain[40]; uint32_t n = mk_tcp_reply(plain, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    uint8_t opt[44]; memset(opt, 0, sizeof(opt));
+    memcpy(opt, plain, 20); opt[0] = 0x46;               /* IHL 6: four option bytes */
+    memcpy(opt + 24, plain + 20, n - 20);
+    uint8_t eth[14 + 44]; memset(eth, 0, sizeof(eth));
+    eth[12] = 0x08; eth[13] = 0x00; memcpy(eth + 14, opt, sizeof(opt));
+    tcp_tr_on_packet(&ctx, eth, 14 + sizeof(opt), 0, g_open_handle);
+    CHECK(!st->jobs[0].active, "variants: Ethernet frame with IP options completes the job");
+
+    /* RTT excludes capture delay. */
+    g_tpub_n = 0;
+    snprintf(r.job_id, sizeof(r.job_id), "V2");
+    tcp_tr_on_job(&ctx, &r);
+    j = &st->jobs[0];
+    port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint64_t wall_now;
+    { struct timeval tv; gettimeofday(&tv, NULL); wall_now = (uint64_t)tv.tv_sec * 1000000ULL + tv.tv_usec; }
+    for (int k = 0; k < TCP_TR_PROBES; k++) if (j->probes[k].sent_usec) j->probes[k].sent_usec -= 100000; /* sent 100 ms ago */
+    n = mk_tcp_reply(plain, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    uint8_t fr[64]; memset(fr, 0, sizeof(fr)); fr[0] = 2; memcpy(fr + 4, plain, n);
+    tcp_tr_on_packet(&ctx, fr, 4 + n, wall_now - 40000 /* captured 40 ms ago */, g_open_handle);
+    double rtt = last_hop_rtt("V2");
+    CHECK(rtt > 50.0 && rtt < 75.0, "variants: RTT is about 60 ms (100 ms since send minus 40 ms capture lag)");
+
+    /* An open failure leaves the job running on the old behaviour. */
+    tcp_tr_shutdown(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    ctx.open_pcap = t_open_pcap; ctx.close_pcap = t_close_pcap;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    st = ctx.userdata;
+    g_open_handle = -1;
+    snprintf(r.job_id, sizeof(r.job_id), "V3");
+    CHECK(tcp_tr_on_job(&ctx, &r) == 0 && st->jobs[0].active, "variants: capture open failure does not fail the job");
+    CHECK(st->ncaps == 0, "variants: a failed open records no handle");
+    g_open_handle = 41;
+    tcp_tr_shutdown(&ctx);
 }
 #endif
 
@@ -713,6 +785,7 @@ int main(void)
     test_iface_for_src4();
 #ifdef PS_TCP_RX_VIA_PCAP
     test_pcap_receive_path();
+    test_pcap_variants();
 #endif
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);

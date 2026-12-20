@@ -28,6 +28,7 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <ifaddrs.h>
+#include <sys/time.h>
 #include <net/if.h>
 
 #include "packetsonde/module_api.h"
@@ -792,9 +793,11 @@ static int tcp_iface_for_src4(const struct in_addr *src, char *name, size_t cap)
 }
 
 /* Handle a TCP segment from the destination (SYN-ACK or RST). pkt starts at
- * the IPv4 header. Matches it to the job whose hop SYN it answers. */
+ * the IPv4 header. Matches it to the job whose hop SYN it answers. lag_usec is
+ * how long the packet sat between capture and now (0 for the raw-socket path),
+ * subtracted from the RTT so buffering does not inflate it. */
 static void tcp_handle_tcp_reply(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
-                                 const uint8_t *pkt, uint32_t len)
+                                 const uint8_t *pkt, uint32_t len, uint64_t lag_usec)
 {
     /* TCP SYN-ACK or RST — destination reached */
     struct tcp_parse_result pr = parse_tcp_reply_v4(pkt, len);
@@ -820,7 +823,8 @@ static void tcp_handle_tcp_reply(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
         for (int k = 0; k < TCP_TR_PROBES; k++) {
             if (!tj->probes[k].replied && tj->probes[k].sent_usec > 0) {
                 tj->probes[k].replied = 1;
-                tj->probes[k].rtt_ms  = (double)(now - tj->probes[k].sent_usec) / 1000.0;
+                uint64_t el = now - tj->probes[k].sent_usec;
+                tj->probes[k].rtt_ms  = (double)(el > lag_usec ? el - lag_usec : 0) / 1000.0;
                 tj->probes_replied++;
                 recorded = 1;
                 break;
@@ -877,7 +881,6 @@ static void tcp_tr_on_packet(ps_module_ctx_t *ctx, const uint8_t *pkt, uint32_t 
                              uint64_t ts_usec, int handle_id)
 {
     struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
-    (void)ts_usec;
     if (!st) return;
     int ours = 0;
     for (int i = 0; i < st->ncaps; i++)
@@ -885,7 +888,16 @@ static void tcp_tr_on_packet(ps_module_ctx_t *ctx, const uint8_t *pkt, uint32_t 
     if (!ours) return;
     uint32_t off = 0;
     if (!tcp_strip_link(pkt, len, &off)) return;
-    tcp_handle_tcp_reply(ctx, st, pkt + off, len - off);
+    /* ts_usec is the pcap capture time (wall clock); probe send times are on the
+     * platform's monotonic clock, so only the age of the packet is comparable. */
+    uint64_t lag = 0;
+    if (ts_usec != 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        uint64_t wall = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+        if (wall > ts_usec && wall - ts_usec < 5000000ULL) lag = wall - ts_usec;
+    }
+    tcp_handle_tcp_reply(ctx, st, pkt + off, len - off, lag);
 }
 
 static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
@@ -935,7 +947,7 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         }
 
     } else if (socket_id == st->tcp_sock4) {
-        tcp_handle_tcp_reply(ctx, st, pkt, len);
+        tcp_handle_tcp_reply(ctx, st, pkt, len, 0);
     }
     /* Other socket IDs are not ours */
 }
