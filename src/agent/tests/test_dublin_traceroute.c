@@ -193,6 +193,34 @@ static void test_translated_ip_id(void)
     dublin_shutdown(&ctx);
 }
 
+/* Some routers quote only IP+8 bytes and zero-pad the quote (RFC 4884 style).
+ * The padding must not be mistaken for a (flow, hop) payload: a reply whose
+ * quoted IP ID is right must still match, and hop 0 is never a real TTL. */
+static void test_zero_padded_quote(void)
+{
+    printf("test_zero_padded_quote:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("Z", "192.0.2.91");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "Z");
+
+    uint8_t pkt[160];
+    memset(pkt, 0, sizeof(pkt));
+    uint32_t n = mk(pkt, "10.0.0.1", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0,
+                    j->flows[0].src_port, dublin_ip_id(j->job_index, 1));
+    (void)n;                      /* quote is zero-padded out to 156 bytes */
+    dublin_on_response(&ctx, pkt, 156, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 1, "padded quote: correct IP ID still matches");
+
+    memset(pkt, 0, sizeof(pkt));
+    mk(pkt, "192.0.0.1", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[1].src_port, 0);
+    dublin_on_response(&ctx, pkt, 156, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 2, "padded quote: zero IP ID with zero payload matches on ports");
+    dublin_shutdown(&ctx);
+}
+
 /* Reached flows stop being probed; completion is also published on
  * traceroute.complete; admin-prohibited ends a flow (H12). */
 static void test_completion_and_unreach(void)
@@ -255,6 +283,7 @@ int main(void)
     test_flow_constant_across_ttls();
     test_concurrent_demux();
     test_translated_ip_id();
+    test_zero_padded_quote();
     test_completion_and_unreach();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }

@@ -310,7 +310,9 @@ static struct dublin_parse_result parse_dublin_icmpv4(const uint8_t *pkt,
         memcpy(&ph, inner_udp + 10, 2);
         res.payload_flow = ntohs(pf);
         res.payload_hop  = ntohs(ph);
-        res.has_payload  = 1;
+        /* Hop 0 is never a real TTL: a router that quotes IP+8 bytes and
+         * zero-pads the rest (RFC 4884 style) is not quoting our payload. */
+        res.has_payload  = res.payload_hop != 0;
     }
 
     res.is_time_exceeded = is_time_exceeded ? 1 : 0;
@@ -857,17 +859,20 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         /* Match src_port against current flow */
         if (pr.src_port != tj->flows[tj->cur_flow].src_port) continue;
         if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
-        /* Attribute the reply to the probe in flight. Prefer the quoted payload
-         * (flow, hop); otherwise the quoted IP ID. A zero ID means a translator
-         * (464XLAT / NAT64, e.g. a carrier's 192.0.0.1) rewrote it: accept on
-         * ports + destination, since one probe per job is in flight. */
-        if (pr.has_payload) {
-            if (pr.payload_flow != (uint16_t)tj->cur_flow ||
-                pr.payload_hop  != (uint16_t)tj->cur_hop) continue;
-        } else if (pr.inner_ip_id != 0 &&
-                   pr.inner_ip_id != dublin_ip_id(tj->job_index, tj->cur_hop)) {
-            continue;
-        }
+        /* Attribute the reply to the probe in flight. Either proof is enough:
+         *   - the quoted payload (flow, hop) names this probe, or
+         *   - the quoted IP ID is non-zero and equals (job, TTL).
+         * A zero IP ID means a translator (464XLAT / NAT64, e.g. a carrier's
+         * 192.0.0.1) rewrote it; with no payload to check either, accept on
+         * ports + destination, since one probe per job is in flight. A payload
+         * that names a different probe, with no valid ID, is a stale reply. */
+        const int payload_ok = pr.has_payload &&
+                               pr.payload_flow == (uint16_t)tj->cur_flow &&
+                               pr.payload_hop  == (uint16_t)tj->cur_hop;
+        const int id_ok      = pr.inner_ip_id != 0 &&
+                               pr.inner_ip_id == dublin_ip_id(tj->job_index, tj->cur_hop);
+        const int untagged   = !pr.has_payload && pr.inner_ip_id == 0;
+        if (!payload_ok && !id_ok && !untagged) continue;
 
         uint64_t now = ps_platform_now_usec();
         tj->probe_replied = 1;
