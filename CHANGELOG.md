@@ -4,6 +4,11 @@ All notable changes to packetsonde. Format roughly follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Fixed — config traps on first start
+- **Config values may be quoted and carry inline comments.** The `.toml` / `.conf` parser now drops a trailing comment (`#` or `;` after whitespace, outside quotes) and one pair of surrounding quotes. Before, `url = ""   # e.g. https://...` read as a non-empty URL (the agent tried to enroll against it) and quoted values broke keys read directly (`[network] listen`, `[agent] socket`, `socket_user`, `[modules]` booleans). A `#` inside a word (`http://h/p#frag`) or inside quotes is kept.
+- **`packaging/packetsonded.toml`:** the `[central]` block is commented out (with its comments on their own lines, safe for older agents too); `packetsonde_bin` is no longer set to `/usr/local/bin/packetsonde`, which is wrong for the .deb (`/usr/bin`) and broke `--via` and `sweep.request`: the default, `packetsonde` from PATH, finds both.
+- **`packetsonde.conf.default`** no longer says active probing is "disabled by default": the traceroute and probe modules are loaded unless set to false (they probe only on request), and `icmp_traceroute` is always loaded.
+
 ### Changed — traceroute agents: fewer timeouts, better accuracy
 - **Silent TTLs are retried** (ICMP / Paris and Dublin). A TTL that gets no reply is re-sent up to 2 more times (waits 0.8 s, 0.8 s, 1.5 s) before it is published as `*`; answered TTLs are never re-sent. Retries stop once 3 consecutive hops have been silent, so a dead tail still costs one timeout per window. The attempt number rides in the probe (ICMP sequence high byte; Dublin UDP length), so the RTT is measured against the attempt that was answered. The ICMP windowing moved into a shared engine (`src/agent/src/trace_engine.{h,c}`); `max_hops` is now capped at 64.
 - **Late replies are no longer discarded** (ICMP / Paris and Dublin). A reply for a TTL that was already published as `*` produces a second `traceroute.hop` frame for that TTL with the same fields plus `"correction": true` (Dublin frames also carry `flow_id`); consumers should replace the hop with the same `job_id` + `hop_number` (+ `flow_id` for Dublin) instead of appending. Corrections are accepted while the trace runs and for 3 s after `traceroute.complete`. Ordinary frames carry no `correction` key.
