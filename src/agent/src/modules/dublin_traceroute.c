@@ -55,6 +55,8 @@
                                                   * targets short. Only trip on a genuine long dead tail. */
 #define DUBLIN_BASE_SRC_PORT   33000
 #define DUBLIN_PORT_STRIDE     1024
+#define DUBLIN_PORT_OFFSETS    512               /* per-destination offset within a stride:
+                                                  * 33000 + 31*1024 + 511 still fits in 16 bits */
 #define DUBLIN_BASE_DST_PORT   33434             /* FIXED for every probe of every flow: the
                                                   * 5-tuple must not change with TTL or ECMP
                                                   * routers hash each TTL differently (H11) */
@@ -128,21 +130,39 @@ struct dublin_state {
 /* Port generation                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Offset shared by all of a job's flows: a hash of the destination, so a
+ * re-trace of the same target probes the same ECMP flows (it used to be the
+ * job slot), moved on to the next offset no other live job uses so ports
+ * stay unique among jobs (review H7). */
+static int dublin_port_offset(const struct dublin_state *st, const struct dublin_trace_job *self)
+{
+    uint32_t h = 2166136261u;
+    for (const char *c = self->dest_addr_str; *c; c++) { h ^= (uint8_t)*c; h *= 16777619u; }
+    for (int k = 0; k < DUBLIN_PORT_OFFSETS; k++) {
+        int off = (int)((h + (uint32_t)k) % DUBLIN_PORT_OFFSETS), used = 0;
+        for (int i = 0; i < DUBLIN_MAX_JOBS && !used; i++) {
+            const struct dublin_trace_job *o = &st->jobs[i];
+            if (o == self || (!o->active && !o->lingering) || o->random_ports) continue;
+            if (o->flow_count > 0 &&
+                (o->flows[0].src_port - DUBLIN_BASE_SRC_PORT) % DUBLIN_PORT_STRIDE == off) used = 1;
+        }
+        if (!used) return off;
+    }
+    return self->job_index;   /* unreachable: more offsets than job slots */
+}
+
 /*
  * Generate source ports for all flows.
- * Spread (default): base + flow_index * stride → 33000, 34024, 35048...
+ * Spread (default): base + flow_index * stride + per-destination offset.
  * Random: DJB hash of (destination + timestamp) seeded, then LCG into 33000-60000
  */
-static void dublin_generate_ports(struct dublin_trace_job *job)
+static void dublin_generate_ports(const struct dublin_state *st, struct dublin_trace_job *job)
 {
     if (!job->random_ports) {
-        /* + job_index (< DUBLIN_MAX_JOBS < DUBLIN_PORT_STRIDE) makes every
-         * (job, flow) source port unique among active jobs, so replies are
-         * attributed to the right job (review H7). */
+        const int off = dublin_port_offset(st, job);
         for (int i = 0; i < job->flow_count; i++) {
             job->flows[i].src_port = (uint16_t)(DUBLIN_BASE_SRC_PORT +
-                                                i * DUBLIN_PORT_STRIDE +
-                                                job->job_index);
+                                                i * DUBLIN_PORT_STRIDE + off);
         }
     } else {
         /* DJB hash seed from destination + timestamp */
@@ -879,7 +899,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
      * directly, so we use DUBLIN_DEFAULT_FLOWS for the initial implementation.
      */
 
-    dublin_generate_ports(tj);
+    dublin_generate_ports(st, tj);
 
     ps_info("dublin_traceroute: starting job '%s' -> '%s' (%s) max_hops=%d flows=%d random=%d",
             tj->job_id, tj->destination, tj->dest_addr_str,

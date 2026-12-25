@@ -294,8 +294,11 @@ static void test_dublin_late_correction(void)
     CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "dublin late: correction published");
     CHECK(count_pub("traceroute.hop", "\"hop_number\":1,\"address\":\"10.0.0.7\"") == 1,
           "dublin late: correction names the responder for TTL 1");
-    CHECK(count_pub("traceroute.hop", "\"flow_id\":0,\"flow_count\":6,\"flow_src_port\":33000,\"method\":\"dublin\",\"correction\":true") == 1,
-          "dublin late: correction carries the flow");
+    char needle[128];
+    snprintf(needle, sizeof(needle),
+             "\"flow_id\":0,\"flow_count\":6,\"flow_src_port\":%u,\"method\":\"dublin\",\"correction\":true",
+             j->flows[0].src_port);
+    CHECK(count_pub("traceroute.hop", needle) == 1, "dublin late: correction carries the flow");
     CHECK(j->cur_flow == 1 && j->cur_hop == 1, "dublin late: walk not disturbed");
     CHECK(strcmp(j->flows[0].hop_ips[0], "10.0.0.7") == 0, "dublin late: path record updated");
     dublin_shutdown(&ctx);
@@ -320,6 +323,38 @@ static void test_dublin_paced(void)
     dublin_shutdown(&ctx);
 }
 
+/* Review Goal 2 item 10: flow source ports depend on the destination, not
+ * on the job slot, so a re-trace probes the same ECMP flows. */
+static void test_dublin_stable_flow_ports(void)
+{
+    printf("test_dublin_stable_flow_ports:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job f = dreq("F", "198.51.100.201"), a = dreq("A", "192.0.2.90");
+    dublin_on_job(&ctx, &f);                       /* occupies slot 0 */
+    dublin_on_job(&ctx, &a);
+    uint16_t ports[DUBLIN_MAX_FLOWS];
+    struct dublin_trace_job *ja = djob(st, "A");
+    for (int i = 0; i < ja->flow_count; i++) ports[i] = ja->flows[i].src_port;
+    int n = ja->flow_count;
+    dublin_shutdown(&ctx);
+
+    fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    st = ctx.userdata;
+    struct ps_job a2 = dreq("A2", "192.0.2.90");
+    dublin_on_job(&ctx, &a2);                      /* slot 0 this time */
+    struct dublin_trace_job *jb = djob(st, "A2");
+    int same = jb->flow_count == n;
+    for (int i = 0; same && i < n; i++) if (jb->flows[i].src_port != ports[i]) same = 0;
+    CHECK(same, "dublin flow: re-trace of the same target uses the same flow ports");
+    int distinct = 1;
+    for (int i = 0; i < n; i++) for (int k = i + 1; k < n; k++) if (ports[i] == ports[k]) distinct = 0;
+    CHECK(distinct, "dublin flow: flows have distinct ports");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
@@ -330,6 +365,7 @@ int main(void)
     test_dublin_retry_bounded();
     test_dublin_late_correction();
     test_dublin_paced();
+    test_dublin_stable_flow_ports();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
     printf("All tests passed.\n");
