@@ -4,6 +4,9 @@ All notable changes to packetsonde. Format roughly follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed — traceroute agents: fewer timeouts, better accuracy
+- **Silent TTLs are retried** (ICMP / Paris and Dublin). A TTL that gets no reply is re-sent up to 2 more times (waits 0.8 s, 0.8 s, 1.5 s) before it is published as `*`; answered TTLs are never re-sent. Retries stop once 3 consecutive hops have been silent, so a dead tail still costs one timeout per window. The attempt number rides in the probe (ICMP sequence high byte; Dublin UDP length), so the RTT is measured against the attempt that was answered. The ICMP windowing moved into a shared engine (`src/agent/src/trace_engine.{h,c}`); `max_hops` is now capped at 64.
+
 ### Added — observation dedupe with preserved temporal data
 - **Repeat sightings are collapsed before they are shipped to central.** The first sighting of a content key is sent at once; repeats inside the key's window (default 900 s, `discovery.dns` 300 s) are counted and sent as ONE summary event when the window ends, carrying `dedupe` = `since` / `first` / `last`, the repeat count `n`, inter-arrival `gap_min` / `gap_max` / `gap_mean` and a run-length timeline `seen` (at most 32 `[offset_s, n]` pairs), all inside the signed envelope. Central count = 1 + `n`.
 - **A change is never suppressed:** any differing field (a new MAC for an IP, an extra DNS answer) is a new sighting at once, and a neighbor whose content changes closes its old window's summary first. Volatile fields (`ts`, `seen_at`, `first_seen`, `last_seen`, `count`, `seq`, `id`, `timestamp`, `observed_at`, `ttl`) are ignored at any depth; DNS answers are compared as a sorted set. The canonical key format is specified in `src/agent/src/obs_dedupe.h` with shared test vectors in `src/agent/tests/fixtures/dedupe_vectors.json`.

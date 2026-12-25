@@ -1,0 +1,108 @@
+#ifndef PS_TRACE_ENGINE_H
+#define PS_TRACE_ENGINE_H
+
+/*
+ * trace_engine.h -- windowed hop scheduler shared by the TTL-walking
+ * traceroute modules (ICMP / Paris, UDP, TCP).
+ *
+ * A module owns sockets, probe encoding and reply parsing. The engine owns
+ * the per-TTL state of one trace and decides what to send and when to
+ * publish:
+ *
+ *   - TTLs are probed PS_TR_WINDOW at a time, in parallel.
+ *   - A window is resolved once every TTL up to the first terminal reply
+ *     (destination reached / unreachable) has either answered or timed out.
+ *   - Silent TTLs of a resolved window are re-sent (up to
+ *     PS_TR_MAX_ATTEMPTS in total, each attempt waiting longer), as long as
+ *     fewer than PS_TR_RETRY_MAX_SILENT consecutive hops have already gone
+ *     silent. A dead tail therefore costs one timeout per window, as before.
+ *   - Hops are published in TTL order once their window is final.
+ *
+ * Time is always passed in by the caller (microseconds, monotonic), so the
+ * engine is deterministic under test.
+ */
+
+#include <stdint.h>
+
+#define PS_TR_WINDOW            4      /* TTLs probed in parallel per round */
+#define PS_TR_MAX_ATTEMPTS      3      /* first probe + 2 retries */
+#define PS_TR_MAX_TTL           64     /* per-TTL history depth; max_hops is clamped to this */
+#define PS_TR_RETRY_MAX_SILENT  3      /* retry only while fewer consecutive hops are silent */
+#define PS_TR_DEFAULT_DEAD_GAP  12     /* stop after this many silent hops once the path replied */
+
+enum ps_tr_kind {
+    PS_TR_KIND_NONE = 0,
+    PS_TR_KIND_TIME_EXCEEDED,          /* intermediate hop */
+    PS_TR_KIND_DEST,                   /* destination answered (echo reply, port unreachable, SYN-ACK/RST) */
+    PS_TR_KIND_UNREACH,                /* other ICMP unreachable: the path ends here */
+};
+
+struct ps_tr_hop {
+    uint64_t sent_usec[PS_TR_MAX_ATTEMPTS]; /* send time of each attempt */
+    uint64_t send_due;      /* when `pending`: the next attempt goes out at/after this time */
+    uint64_t deadline;      /* the latest attempt times out at this time */
+    uint8_t  pending;       /* an attempt is scheduled but not sent yet */
+    uint8_t  attempts;      /* attempts sent so far */
+    uint8_t  replied;
+    uint8_t  published;     /* a traceroute.hop frame has been emitted */
+    uint8_t  kind;          /* enum ps_tr_kind (when replied) */
+    uint8_t  attempt;       /* which attempt the reply answered */
+    int16_t  icmp_type;     /* -1 = not an ICMP reply */
+    int16_t  icmp_code;
+    double   rtt_ms;
+    char     addr[64];      /* responder ("" = silent) */
+};
+
+struct ps_tr;
+
+struct ps_tr_ops {
+    /* Send attempt `attempt` (0-based) of the probe for `ttl`. Return the send
+     * timestamp in usec if the transport knows it, else 0 (the engine then
+     * uses `now`). */
+    uint64_t (*send)(struct ps_tr *t, int ttl, int attempt, uint64_t now);
+    /* Publish one hop. */
+    void (*publish_hop)(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop);
+    /* The trace ended. reason: reached | unreachable | dead_gap | max_hops */
+    void (*publish_complete)(struct ps_tr *t, int reached, int hop_count, const char *reason);
+};
+
+struct ps_tr {
+    const struct ps_tr_ops *ops;
+    void    *owner;                 /* the module's job */
+    char     dest_addr[64];         /* numeric destination: an unreachable from it counts as reached */
+    int      max_hops;
+    int      max_dead_gap;
+
+    int      cur_hop;               /* first TTL of the current window */
+    int      any_reply_seen;
+    int      consec_dead_hops;      /* silent hops since the last reply (after any_reply_seen) */
+    int      silent_run;            /* silent hops since the last reply (from the start) */
+    int      reached;
+    int      done;                  /* traceroute.complete published */
+    struct ps_tr_hop hops[PS_TR_MAX_TTL + 1];   /* index = TTL */
+};
+
+/* The clock modules use for engine calls (monotonic usec). Tests replace it
+ * so on_job / on_response / tick share one synthetic timeline. */
+typedef uint64_t (*ps_tr_clock_fn)(void);
+void     ps_tr_set_clock(ps_tr_clock_fn fn);   /* NULL = ps_platform_now_usec */
+uint64_t ps_tr_now(void);
+
+/* Timeout of attempt n (0-based). */
+uint64_t ps_tr_attempt_timeout_usec(int attempt);
+
+/* Initialise and fire the first window. */
+void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
+                 const char *dest_addr, int max_hops, uint64_t now);
+
+/* A reply matched this trace for `ttl`. attempt < 0 = unknown (the latest
+ * attempt is assumed). rx_usec is the receive time. icmp_type < 0 = not an
+ * ICMP reply. Returns 1 if the reply was used, 0 if it was ignored. */
+int  ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
+                    const char *addr, int icmp_type, int icmp_code,
+                    uint64_t rx_usec, uint64_t now);
+
+/* Drive timeouts and scheduled sends. */
+void ps_tr_tick(struct ps_tr *t, uint64_t now);
+
+#endif /* PS_TRACE_ENGINE_H */

@@ -2,13 +2,16 @@
  * icmp_traceroute.c — Dual-stack ICMP traceroute module for PacketSonde Agent
  *
  * Replaces the Python+nmap agent. Supports IPv4 and IPv6.
- * Up to 8 concurrent trace jobs, 3 probes per hop, 3-second timeout.
+ * Up to 64 concurrent trace jobs. TTLs are probed 4 at a time; silent TTLs
+ * are retried (see trace_engine.h for windowing, retries and timeouts).
  *
  * Probe identifier: per-trace unique ICMP id (classic) or paris_id (Paris:
  *   per-destination hash, bumped to a free value if another ACTIVE job already
  *   uses it). Each trace accepts only replies bearing its own id, so
  *   concurrent traces don't capture each other's replies.
- * Sequence number: hop number (1-based).
+ * Sequence number: (attempt << 8) | TTL, so a reply names the exact probe it
+ *   answers (RTT is measured against that attempt's send time). Paris probes
+ *   keep a constant checksum for any sequence value.
  */
 
 #include <stdio.h>
@@ -32,22 +35,13 @@
 #include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
+#include "trace_engine.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
 /* ------------------------------------------------------------------ */
 
 #define ICMP_TR_MAX_JOBS      64
-#define ICMP_TR_PROBES        3
-#define ICMP_TR_WINDOW        4                  /* TTLs probed in PARALLEL per round (front-runs dead gaps):
-                                                  * one 800ms wait covers a chunk of hops instead of one each,
-                                                  * so a long dead tail costs ~ceil(gap/WINDOW) waits, not gap. */
-#define ICMP_TR_TIMEOUT_USEC  (800 * 1000ULL)    /* per-hop wait: 800ms (was 3s -> dominated wall time) */
-#define ICMP_TR_MAX_DEAD_GAP  12                 /* stop once N consecutive hops go dark after the path replied.
-                                                  * 12 (not 4): normal internet paths have interior gaps of
-                                                  * 4-8 silent hops (MPLS/firewalls that forward but send no
-                                                  * time-exceeded); a small threshold falsely cut reachable
-                                                  * targets short. 12 only trips on a genuine long dead tail. */
 #define ICMP_TR_PROBE_ID      0x5053              /* "PS" */
 #define ICMP_TR_DEFAULT_HOPS  30
 
@@ -66,12 +60,6 @@
 /* Structures                                                           */
 /* ------------------------------------------------------------------ */
 
-struct probe_slot {
-    uint64_t sent_usec;   /* 0 = not yet sent */
-    int      replied;
-    double   rtt_ms;
-};
-
 struct trace_job {
     int      active;
     char     job_id[64];
@@ -84,25 +72,11 @@ struct trace_job {
     struct sockaddr_storage dest_sa;
     socklen_t               dest_sa_len;
 
-    int      cur_hop;             /* 1-based: FIRST TTL of the current in-flight window */
-    /* Window of TTLs probed in PARALLEL each round (front-runs dead gaps): win[i] is TTL cur_hop+i.
-     * One 800ms timeout covers the whole chunk instead of one-per-hop. */
-    uint64_t win_sent_usec;       /* when the current window was fired */
-    struct hop_slot {
-        int    sent;              /* a probe was sent for this TTL */
-        int    replied;           /* a reply arrived for it */
-        int    is_dest;           /* the reply was an echo reply (destination reached at this TTL) */
-        int    unreach;           /* the reply was ICMP destination-unreachable: path ends here */
-        uint8_t icmp_type, icmp_code; /* of the reply (meaningful when replied) */
-        double rtt_ms;
-        char   addr[64];          /* responding hop address ("" = silent) */
-    } win[ICMP_TR_WINDOW];
-
-    int      reached;             /* destination responded */
-    int      any_reply_seen;      /* the path has replied at least once (arm the dead-gap early-stop) */
-    int      consec_dead_hops;    /* consecutive silent hops after any_reply_seen (early-stop at MAX_DEAD_GAP) */
     uint16_t paris_id;            /* Per-destination flow ID for Paris mode */
     uint16_t probe_id;            /* Per-trace unique ICMP id for classic mode */
+
+    ps_module_ctx_t *ctx;         /* owning module context (engine callbacks) */
+    struct ps_tr     tr;          /* per-TTL state, windowing, retries */
 };
 
 struct icmp_tr_state {
@@ -514,58 +488,36 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
 /* Publishing                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Additive hop annotation (wire-compatible: new keys only). */
-struct hop_extra {
-    const char *reply_kind;   /* "time_exceeded" | "echo_reply" | "unreachable" | NULL */
-    int         icmp_type;    /* -1 = omit */
-    int         icmp_code;
-};
-
-static void publish_hop_ex(ps_module_ctx_t *ctx, const struct trace_job *job,
-                           int hop_number, const char *addr, const char *hostname,
-                           const struct probe_slot *probes, int n_probes,
-                           int is_filtered, const struct hop_extra *ex);
-
 static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
-                        int hop_number, const char *addr, const char *hostname,
-                        const struct probe_slot *probes, int n_probes,
-                        int is_filtered)
-{
-    publish_hop_ex(ctx, job, hop_number, addr, hostname, probes, n_probes,
-                   is_filtered, NULL);
-}
-
-static void publish_hop_ex(ps_module_ctx_t *ctx, const struct trace_job *job,
-                           int hop_number, const char *addr, const char *hostname,
-                           const struct probe_slot *probes, int n_probes,
-                           int is_filtered, const struct hop_extra *ex)
+                        int hop_number, const struct ps_tr_hop *hop,
+                        const char *hostname)
 {
     char buf[1024];
     struct ps_json j;
     ps_json_init(&j, buf, sizeof(buf));
+
+    const char *addr = hop->replied ? hop->addr : "";
 
     ps_json_object_begin(&j);
     ps_json_key_string(&j, "job_id",      job->job_id);
     ps_json_key_string(&j, "destination", job->destination);
     ps_json_key_string(&j, "dest_ip",     job->dest_addr_str);
     ps_json_key_int   (&j, "hop_number",  hop_number);
-    ps_json_key_string(&j, "address",     addr ? addr : "");
+    ps_json_key_string(&j, "address",     addr);
     ps_json_key_string(&j, "hostname",    hostname ? hostname : "");
 
     ps_json_array_begin(&j, "rtts");
-    for (int i = 0; i < n_probes; i++) {
-        if (probes[i].replied) {
-            ps_json_array_double(&j, probes[i].rtt_ms);
-        }
-    }
+    if (hop->replied) ps_json_array_double(&j, hop->rtt_ms);
     ps_json_array_end(&j);
 
-    ps_json_key_bool(&j, "is_filtered", is_filtered);
-    if (ex) {
-        if (ex->reply_kind) ps_json_key_string(&j, "reply_kind", ex->reply_kind);
-        if (ex->icmp_type >= 0) {
-            ps_json_key_int(&j, "icmp_type", ex->icmp_type);
-            ps_json_key_int(&j, "icmp_code", ex->icmp_code);
+    ps_json_key_bool(&j, "is_filtered", !hop->replied);
+    if (hop->replied) {   /* additive annotations (only on answered hops) */
+        ps_json_key_string(&j, "reply_kind",
+                           hop->kind == PS_TR_KIND_UNREACH ? "unreachable"
+                           : hop->kind == PS_TR_KIND_DEST ? "echo_reply" : "time_exceeded");
+        if (hop->icmp_type >= 0) {
+            ps_json_key_int(&j, "icmp_type", hop->icmp_type);
+            ps_json_key_int(&j, "icmp_code", hop->icmp_code);
         }
     }
     ps_json_object_end(&j);
@@ -644,106 +596,75 @@ static struct trace_job *find_free_job(struct icmp_tr_state *st)
     return NULL;
 }
 
-/* Fire the current window: one probe for each TTL in [cur_hop, cur_hop+WINDOW), all at once, so their
- * timeouts overlap (a dead run costs one wait per window, not per hop). seq = TTL disambiguates hops. */
-static void send_probes(ps_module_ctx_t *ctx, struct icmp_tr_state *st,
-                        struct trace_job *job)
+/* Engine op: send attempt `attempt` of the probe for `ttl`. */
+static uint64_t icmp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now)
 {
+    (void)now;
+    struct trace_job *job = (struct trace_job *)t->owner;
+    ps_module_ctx_t *ctx = job->ctx;
+    struct icmp_tr_state *st = (struct icmp_tr_state *)ctx->userdata;
     uint8_t  buf[64];
     uint32_t pkt_len;
+    const uint16_t seq = (uint16_t)(((attempt & 0xFF) << 8) | (ttl & 0xFF));
 
-    memset(job->win, 0, sizeof(job->win));
-    job->win_sent_usec = ps_platform_now_usec();
-
-    for (int i = 0; i < ICMP_TR_WINDOW; i++) {
-        const int ttl = job->cur_hop + i;
-        if (ttl > job->max_hops) break;   /* don't probe past the hop budget */
-        job->win[i].sent = 1;
-
-        if (job->af == AF_INET) {
-            if (job->paris) {
-                pkt_len = build_icmpv4_probe_paris(buf, sizeof(buf), job->paris_id, (uint16_t)ttl);
-            } else {
-                pkt_len = build_icmpv4_probe(buf, sizeof(buf), (uint8_t)ttl,
-                                             (const struct sockaddr_in *)&job->dest_sa,
-                                             job->probe_id, (uint16_t)ttl);
-            }
-            if (pkt_len == 0) { ps_warn("icmp_traceroute: failed to build ICMPv4 probe"); continue; }
-            ctx->send_raw(ctx, st->sock4, (uint8_t)ttl,
-                          (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+    if (job->af == AF_INET) {
+        if (job->paris) {
+            pkt_len = build_icmpv4_probe_paris(buf, sizeof(buf), job->paris_id, seq);
         } else {
-            if (job->paris) {
-                pkt_len = build_icmpv6_probe_paris(buf, sizeof(buf),
-                                                    (const struct sockaddr_in6 *)&job->dest_sa,
-                                                    job->paris_id, (uint16_t)ttl);
-            } else {
-                pkt_len = build_icmpv6_probe(buf, sizeof(buf),
-                                              (const struct sockaddr_in6 *)&job->dest_sa,
-                                              job->probe_id, (uint16_t)ttl);
-            }
-            if (pkt_len == 0) { ps_warn("icmp_traceroute: failed to build ICMPv6 probe"); continue; }
-            ctx->send_raw(ctx, st->sock6, (uint8_t)ttl,
-                          (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+            pkt_len = build_icmpv4_probe(buf, sizeof(buf), (uint8_t)ttl,
+                                         (const struct sockaddr_in *)&job->dest_sa,
+                                         job->probe_id, seq);
         }
+        if (pkt_len == 0) { ps_warn("icmp_traceroute: failed to build ICMPv4 probe"); return 0; }
+        ctx->send_raw(ctx, st->sock4, (uint8_t)ttl,
+                      (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+    } else {
+        if (job->paris) {
+            pkt_len = build_icmpv6_probe_paris(buf, sizeof(buf),
+                                                (const struct sockaddr_in6 *)&job->dest_sa,
+                                                job->paris_id, seq);
+        } else {
+            pkt_len = build_icmpv6_probe(buf, sizeof(buf),
+                                          (const struct sockaddr_in6 *)&job->dest_sa,
+                                          job->probe_id, seq);
+        }
+        if (pkt_len == 0) { ps_warn("icmp_traceroute: failed to build ICMPv6 probe"); return 0; }
+        ctx->send_raw(ctx, st->sock6, (uint8_t)ttl,
+                      (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
     }
-
-    ps_debug("icmp_traceroute: sent window [%d..%d] for job '%s'",
-             job->cur_hop, job->cur_hop + ICMP_TR_WINDOW - 1, job->job_id);
+    ps_debug("icmp_traceroute: sent ttl=%d attempt=%d for job '%s'", ttl, attempt, job->job_id);
+    return 0;
 }
 
-/* Process the resolved window IN ORDER: publish each hop, advance the dead-gap counter, and stop on
- * reached / max-hops / dead-gap. If the whole window passes without stopping, fire the next window. */
-static void process_window(ps_module_ctx_t *ctx, struct icmp_tr_state *st, struct trace_job *job)
+/* Engine op: publish one hop. */
+static void icmp_tr_publish_hop(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop)
 {
-    for (int i = 0; i < ICMP_TR_WINDOW; i++) {
-        const int ttl = job->cur_hop + i;
-        if (!job->win[i].sent) { break; }   /* past max_hops -> no more hops in this window */
+    struct trace_job *job = (struct trace_job *)t->owner;
+    char hostname[NI_MAXHOST];
+    if (hop->replied && hop->addr[0] != '\0') resolve_hostname(job->af, hop->addr, hostname, sizeof(hostname));
+    else                                       hostname[0] = '\0';
+    publish_hop(job->ctx, job, ttl, hop, hostname);
+}
 
-        const int   had_reply = job->win[i].replied;
-        const char *hop_addr  = had_reply ? job->win[i].addr : "";
+/* Engine op: the trace ended. */
+static void icmp_tr_publish_complete(struct ps_tr *t, int reached, int hop_count, const char *reason)
+{
+    struct trace_job *job = (struct trace_job *)t->owner;
+    ps_info("icmp_traceroute: complete '%s' -> %s  reached=%d final_hop=%d dead_gap=%d [%s]",
+            job->job_id, job->dest_addr_str, reached, hop_count, t->consec_dead_hops, reason);
+    publish_complete(job->ctx, job, reached, hop_count, reason);
+}
 
-        char hostname[NI_MAXHOST];
-        if (had_reply && hop_addr[0] != '\0') { resolve_hostname(job->af, hop_addr, hostname, sizeof(hostname)); }
-        else                                  { hostname[0] = '\0'; }
+static const struct ps_tr_ops icmp_tr_ops = {
+    .send             = icmp_tr_send,
+    .publish_hop      = icmp_tr_publish_hop,
+    .publish_complete = icmp_tr_publish_complete,
+};
 
-        /* Adapt the single window slot to publish_hop's probe-array shape. */
-        struct probe_slot ps1 = { .sent_usec = job->win_sent_usec, .replied = had_reply, .rtt_ms = job->win[i].rtt_ms };
-        struct hop_extra ex = { NULL, -1, 0 };
-        if (had_reply) {
-            ex.reply_kind = job->win[i].unreach ? "unreachable"
-                          : job->win[i].is_dest ? "echo_reply" : "time_exceeded";
-            ex.icmp_type  = job->win[i].icmp_type;
-            ex.icmp_code  = job->win[i].icmp_code;
-        }
-        publish_hop_ex(ctx, job, ttl, hop_addr, hostname, &ps1, 1, /*is_filtered=*/!had_reply, &ex);
-
-        /* Dead-gap: a responding hop resets the counter; once the path has replied, each silent hop bumps it. */
-        if (had_reply) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
-        else if (job->any_reply_seen) { job->consec_dead_hops++; }
-
-        if (job->win[i].is_dest) { job->reached = 1; }
-
-        /* ICMP unreachable is a definitive end of the path. If the
-         * destination itself sent it, the destination was reached. */
-        const int unreach = had_reply && job->win[i].unreach;
-        if (unreach && strcmp(hop_addr, job->dest_addr_str) == 0) { job->reached = 1; }
-
-        const int early_stop = (job->any_reply_seen && job->consec_dead_hops >= ICMP_TR_MAX_DEAD_GAP);
-        if (job->reached || unreach || ttl >= job->max_hops || early_stop) {
-            const char *reason = unreach ? "unreachable"
-                               : job->reached ? "reached"
-                               : early_stop ? "dead_gap" : "max_hops";
-            ps_info("icmp_traceroute: complete '%s' -> %s  reached=%d final_hop=%d dead_gap=%d [%s]",
-                    job->job_id, job->dest_addr_str, job->reached, ttl, job->consec_dead_hops, reason);
-            publish_complete(ctx, job, job->reached, ttl, reason);
-            memset(job, 0, sizeof(*job));  /* free the slot */
-            return;
-        }
-    }
-
-    /* Whole window passed without stopping -> advance the frontier and fire the next window. */
-    job->cur_hop += ICMP_TR_WINDOW;
-    send_probes(ctx, st, job);
+/* Free a job slot once its trace has ended. */
+static void icmp_tr_reap(struct trace_job *tj)
+{
+    if (tj->active && tj->tr.done) memset(tj, 0, sizeof(*tj));
 }
 
 /* ------------------------------------------------------------------ */
@@ -861,9 +782,10 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     strncpy(tj->job_id,     job->job_id,     sizeof(tj->job_id) - 1);
     strncpy(tj->destination, job->destination, sizeof(tj->destination) - 1);
     tj->max_hops = job->max_hops > 0 ? job->max_hops : ICMP_TR_DEFAULT_HOPS;
-    tj->cur_hop  = 1;
+    if (tj->max_hops > PS_TR_MAX_TTL) tj->max_hops = PS_TR_MAX_TTL;
     tj->active   = 1;
     tj->paris    = is_paris;
+    tj->ctx      = ctx;
 
     /*
      * Classic mode: give this trace a UNIQUE non-zero ICMP id so that when
@@ -906,7 +828,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
             tj->af == AF_INET ? "IPv4" : "IPv6",
             is_paris ? " [PARIS]" : "");
 
-    send_probes(ctx, st, tj);
+    ps_tr_start(&tj->tr, &icmp_tr_ops, tj, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     return 0;
 }
 
@@ -915,8 +837,6 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 {
     struct icmp_tr_state *st = (struct icmp_tr_state *)ctx->userdata;
     if (!st) return;
-
-    (void)ts_usec;
 
     /* Determine address family from which socket received this */
     int resp_af = 0;
@@ -959,7 +879,10 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (!pr.valid) return;
 
-    uint16_t hop_num = pr.seq;
+    const int ttl     = pr.seq & 0xFF;
+    const int attempt = pr.seq >> 8;
+    const uint64_t now = ps_tr_now();
+    const uint64_t rx  = ts_usec ? ts_usec : now;
 
     /*
      * Find matching job. A reply matches a job iff its ICMP id equals that
@@ -980,10 +903,6 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         uint16_t expected_id = tj->paris ? tj->paris_id : tj->probe_id;
         if (pr.id != expected_id) continue;
 
-        /* Sequence (hop number) must fall inside the current in-flight window. */
-        const int widx = (int)hop_num - tj->cur_hop;
-        if (widx < 0 || widx >= ICMP_TR_WINDOW || !tj->win[widx].sent) continue;
-
         /* DESTINATION must match. The 16-bit id can collide across concurrent jobs (paris_id is a hash of
          * the target; probe_id is 16-bit) — that collision, amplified by high concurrency, was mixing
          * results at receive time. So also require the reply to belong to THIS target: a time-exceeded
@@ -996,30 +915,13 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
                 strcmp(pr.src_addr, tj->dest_addr_str) != 0) continue;
         }
 
-        /* Record into the window slot (first reply for this TTL wins). */
-        if (!tj->win[widx].replied) {
-            const uint64_t now = ps_platform_now_usec();
-            tj->win[widx].replied = 1;
-            tj->win[widx].rtt_ms  = (double)(now - tj->win_sent_usec) / 1000.0;
-            tj->win[widx].is_dest = !pr.is_time_exceeded && !pr.is_unreach; /* echo reply => destination reached */
-            tj->win[widx].unreach = pr.is_unreach;
-            tj->win[widx].icmp_type = pr.icmp_type;
-            tj->win[widx].icmp_code = pr.icmp_code;
-            strncpy(tj->win[widx].addr, pr.src_addr, sizeof(tj->win[widx].addr) - 1);
-            tj->win[widx].addr[sizeof(tj->win[widx].addr) - 1] = '\0';
-        }
-
-        /* If every sent hop in the window has replied, process it now; otherwise tr_tick processes it when
-         * the window's single timeout elapses (silent hops become '*'). */
-        /* A terminal reply (echo reply / unreachable) ends the trace, so
-         * slots after the first terminal one don't need to be waited for. */
-        int all_in = 1;
-        for (int w = 0; w < ICMP_TR_WINDOW; w++) {
-            if (!tj->win[w].sent) break;
-            if (!tj->win[w].replied) { all_in = 0; break; }
-            if (tj->win[w].is_dest || tj->win[w].unreach) break;
-        }
-        if (all_in) { process_window(ctx, st, tj); }
+        enum ps_tr_kind kind = pr.is_unreach ? PS_TR_KIND_UNREACH
+                             : pr.is_time_exceeded ? PS_TR_KIND_TIME_EXCEEDED
+                             : PS_TR_KIND_DEST;   /* echo reply => destination reached */
+        if (!ps_tr_on_reply(&tj->tr, ttl, attempt, kind, pr.src_addr,
+                            pr.icmp_type, pr.icmp_code, rx, now))
+            continue;
+        icmp_tr_reap(tj);
         break;
     }
 }
@@ -1033,12 +935,8 @@ static void tr_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
         struct trace_job *tj = &st->jobs[i];
         if (!tj->active) continue;
 
-        /* One timeout covers the whole window. When it elapses, process whatever came back (any still-
-         * silent hops become '*') and advance to the next window. */
-        if (tj->win_sent_usec != 0 && (now_usec - tj->win_sent_usec) >= ICMP_TR_TIMEOUT_USEC) {
-            ps_debug("icmp_traceroute: window [%d..] timed out for job '%s'", tj->cur_hop, tj->job_id);
-            process_window(ctx, st, tj);
-        }
+        ps_tr_tick(&tj->tr, now_usec);
+        icmp_tr_reap(tj);
     }
 }
 

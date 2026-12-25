@@ -51,9 +51,35 @@ static int g_next_handle;
 
 static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
 { (void)c; (void)af; (void)proto; return g_next_handle++; }
+#define FAKE_MAX_SENT 1024
+static struct { uint8_t ttl; uint16_t seq; } g_sent[FAKE_MAX_SENT];
+static int g_sent_n;
 static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
                          const uint8_t *pkt, uint32_t len)
-{ (void)c; (void)h; (void)ttl; (void)d; (void)pkt; (void)len; return 0; }
+{
+    (void)c; (void)h; (void)d;
+    if (len >= 8 && g_sent_n < FAKE_MAX_SENT) {
+        uint16_t s; memcpy(&s, pkt + 6, 2);
+        g_sent[g_sent_n].ttl = ttl;
+        g_sent[g_sent_n].seq = ntohs(s);
+        g_sent_n++;
+    }
+    return 0;
+}
+static int sent_for_ttl(int ttl)
+{
+    int n = 0;
+    for (int i = 0; i < g_sent_n; i++) if (g_sent[i].ttl == ttl) n++;
+    return n;
+}
+/* Synthetic clock for tr_tick. */
+static uint64_t g_now;
+static uint64_t fake_clock(void) { return g_now; }
+static void advance(ps_module_ctx_t *c, uint64_t ms)
+{
+    /* Step in 10 ms increments so staggered / paced sends go out on time. */
+    for (uint64_t t = 0; t < ms; t += 10) { g_now += 10000; tr_tick(c, g_now); }
+}
 static int fake_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
 {
     (void)c;
@@ -75,6 +101,9 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     c->publish           = fake_publish;
     g_pub_n = 0;
     g_next_handle = 0;
+    g_sent_n = 0;
+    g_now = ps_platform_now_usec();
+    ps_tr_set_clock(fake_clock);
     setenv("PS_TRACEROUTE_RDNS", "off", 1);   /* no DNS in unit tests */
 }
 
@@ -147,12 +176,12 @@ static void test_paris_same_destination_concurrent(void)
     uint8_t pkt[64];
     uint32_t n = make_te_v4(pkt, "10.0.0.1", "192.0.2.9", ICMP_TYPE_TIME_EXCEEDED, 0, jb->paris_id, 1);
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
-    CHECK(jb->win[0].replied == 1, "paris2: B's reply recorded on B");
-    CHECK(ja->win[0].replied == 0, "paris2: B's reply NOT stolen by A");
+    CHECK(jb->tr.hops[1].replied == 1, "paris2: B's reply recorded on B");
+    CHECK(ja->tr.hops[1].replied == 0, "paris2: B's reply NOT stolen by A");
 
     n = make_te_v4(pkt, "10.0.0.2", "192.0.2.9", ICMP_TYPE_TIME_EXCEEDED, 0, ja->paris_id, 1);
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
-    CHECK(ja->win[0].replied == 1 && strcmp(ja->win[0].addr, "10.0.0.2") == 0,
+    CHECK(ja->tr.hops[1].replied == 1 && strcmp(ja->tr.hops[1].addr, "10.0.0.2") == 0,
           "paris2: A's reply recorded on A");
 
     /* Finish A and start C to the same destination: C reuses A's stable id
@@ -473,13 +502,13 @@ static void test_ipv6_hop_address(void)
     uint8_t pkt[128];
     uint32_t n = make_v6_reply(pkt, "2001:db8::1", "2001:db8::50", ICMPV6_TYPE_TIME_EXCEEDED, id, 1);
     tr_on_response(&ctx, pkt, n, 0, st->sock6);
-    CHECK(j->win[0].replied && strcmp(j->win[0].addr, "2001:db8::1") == 0, "v6: hop 1 address from synthetic header");
+    CHECK(j->tr.hops[1].replied && strcmp(j->tr.hops[1].addr, "2001:db8::1") == 0, "v6: hop 1 address from synthetic header");
 
     /* Echo reply from someone other than the destination is rejected now
      * that the source is known. */
     n = make_v6_reply(pkt, "2001:db8::bad", "", ICMPV6_TYPE_ECHO_REPLY, id, 2);
     tr_on_response(&ctx, pkt, n, 0, st->sock6);
-    CHECK(!j->win[1].replied, "v6: echo reply from non-destination ignored");
+    CHECK(!j->tr.hops[2].replied, "v6: echo reply from non-destination ignored");
 
     n = make_v6_reply(pkt, "2001:db8::50", "", ICMPV6_TYPE_ECHO_REPLY, id, 2);
     tr_on_response(&ctx, pkt, n, 0, st->sock6);
@@ -487,6 +516,94 @@ static void test_ipv6_hop_address(void)
     CHECK(count_pub("traceroute.hop", "\"address\":\"2001:db8::1\"") == 1, "v6: hop 1 published with address");
     CHECK(count_pub("traceroute.hop", "unknown") == 0, "v6: no 'unknown' addresses");
     CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "v6: reached");
+    tr_shutdown(&ctx);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Retries of silent TTLs (review Goal 2 item 1)                        */
+/* ------------------------------------------------------------------ */
+
+static uint16_t last_seq_for_ttl(int ttl)
+{
+    for (int i = g_sent_n - 1; i >= 0; i--) if (g_sent[i].ttl == ttl) return g_sent[i].seq;
+    return 0;
+}
+
+/* Only the silent TTL of a window is re-sent, with the attempt number in the
+ * high byte of the ICMP sequence, and nothing is published until the window
+ * is resolved. */
+static void test_retry_silent_ttls_only(void)
+{
+    printf("test_retry_silent_ttls_only:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("R", "192.0.2.60", "icmp");
+    CHECK(tr_on_job(&ctx, &r) == 0, "retry: job starts");
+    advance(&ctx, 200);
+    uint16_t id = job_by_id(st, "R")->probe_id;
+    CHECK(sent_for_ttl(1) == 1 && sent_for_ttl(4) == 1, "retry: window 1..4 sent once");
+
+    uint8_t pkt[64];
+    const char *rt[] = { "", "10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4" };
+    for (int t = 1; t <= 4; t++) {
+        if (t == 3) continue;
+        uint32_t n = make_te_v4(pkt, rt[t], "192.0.2.60", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
+        tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    }
+    CHECK(count_pub("traceroute.hop", NULL) == 0, "retry: nothing published before the window resolves");
+
+    advance(&ctx, 850);
+    CHECK(sent_for_ttl(3) == 2, "retry: silent TTL 3 re-sent after the first timeout");
+    CHECK(sent_for_ttl(1) == 1 && sent_for_ttl(2) == 1 && sent_for_ttl(4) == 1,
+          "retry: answered TTLs are not re-sent");
+    CHECK(last_seq_for_ttl(3) == ((1 << 8) | 3), "retry: attempt 1 rides in the sequence high byte");
+    CHECK(count_pub("traceroute.hop", NULL) == 0, "retry: still nothing published while retrying");
+
+    advance(&ctx, 850);
+    CHECK(sent_for_ttl(3) == 3, "retry: second retry sent");
+    CHECK(last_seq_for_ttl(3) == ((2 << 8) | 3), "retry: attempt 2 in the sequence");
+
+    uint32_t n = make_te_v4(pkt, rt[3], "192.0.2.60", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)((2 << 8) | 3));
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", NULL) == 4, "retry: window published once TTL 3 answered");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"10.0.0.3\"") == 1, "retry: TTL 3 has its responder");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 0, "retry: no silent hop published");
+    advance(&ctx, 200);
+    CHECK(sent_for_ttl(5) == 1, "retry: next window sent");
+    tr_shutdown(&ctx);
+}
+
+/* Retries are bounded: once 3 consecutive hops have gone silent (after all
+ * retries), later silent windows are not retried, so a dead tail costs one
+ * timeout per window as before. */
+static void test_retry_bounded_by_dead_gap(void)
+{
+    printf("test_retry_bounded_by_dead_gap:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("G", "192.0.2.61", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    uint16_t id = job_by_id(st, "G")->probe_id;
+    uint8_t pkt[64];
+    for (int t = 1; t <= 4; t++) {
+        uint32_t n = make_te_v4(pkt, "10.0.1.1", "192.0.2.61", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
+        tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    }
+    CHECK(count_pub("traceroute.hop", NULL) == 4, "deadgap: hops 1-4 published");
+
+    /* Window 5..8 is dark: retried twice (0.8 s + 0.8 s + 1.5 s). */
+    advance(&ctx, 200 + 800 + 800 + 1500 + 100);
+    CHECK(sent_for_ttl(5) == 3 && sent_for_ttl(8) == 3, "deadgap: first dark window retried twice");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 4, "deadgap: hops 5-8 published silent");
+
+    /* Window 9..12 is dark too, but the dead-gap counter is now >= 3. */
+    advance(&ctx, 200 + 850);
+    CHECK(sent_for_ttl(9) == 1 && sent_for_ttl(12) == 1, "deadgap: later dark window not retried");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 8, "deadgap: hops 9-12 published after one timeout");
     tr_shutdown(&ctx);
 }
 
@@ -502,6 +619,8 @@ int main(void)
     test_paris_same_destination_concurrent();
     test_unreachable_ends_trace();
     test_ipv6_hop_address();
+    test_retry_silent_ttls_only();
+    test_retry_bounded_by_dead_gap();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

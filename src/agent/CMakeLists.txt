@@ -83,6 +83,7 @@ set(AGENT_CORE_SOURCES
     src/iface_enum.c
     src/iface_snapshot.c
     src/rdns.c
+    src/trace_engine.c
     src/modules/icmp_traceroute.c
     src/modules/tcp_traceroute.c
     src/modules/udp_traceroute.c
@@ -206,7 +207,7 @@ target_link_libraries(test_priv_stream_integrity PRIVATE packetsonde_lib pthread
 add_test(NAME test_priv_stream_integrity COMMAND test_priv_stream_integrity)
 
 # Dublin traceroute state machine (review H7/H11/H12)
-add_executable(test_dublin_traceroute tests/test_dublin_traceroute.c src/platform/unix.c src/rdns.c)
+add_executable(test_dublin_traceroute tests/test_dublin_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c)
 target_include_directories(test_dublin_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test_dublin_traceroute PRIVATE packetsonde_lib pthread)
@@ -265,7 +266,7 @@ target_link_libraries(test_flow_tracker_status PRIVATE packetsonde_lib)
 add_test(NAME test_flow_tracker_status COMMAND test_flow_tracker_status)
 
 # Test: ICMP traceroute module (includes .c directly — no root or network needed)
-add_executable(test_icmp_traceroute tests/test_icmp_traceroute.c src/platform/unix.c src/rdns.c)
+add_executable(test_icmp_traceroute tests/test_icmp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c)
 target_include_directories(test_icmp_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -276,7 +277,7 @@ target_compile_definitions(test_icmp_traceroute PRIVATE PS_TESTING=1)
 add_test(NAME test_icmp_traceroute COMMAND test_icmp_traceroute)
 
 # Test: TCP traceroute module (includes .c directly — no root or network needed)
-add_executable(test_tcp_traceroute tests/test_tcp_traceroute.c src/platform/unix.c src/rdns.c)
+add_executable(test_tcp_traceroute tests/test_tcp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c)
 target_include_directories(test_tcp_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(test_tcp_traceroute PRIVATE packetsonde_lib)
@@ -284,7 +285,7 @@ target_compile_definitions(test_tcp_traceroute PRIVATE PS_TESTING=1)
 add_test(NAME test_tcp_traceroute COMMAND test_tcp_traceroute)
 
 # Test: UDP traceroute module (includes .c directly — no root or network needed)
-add_executable(test_udp_traceroute tests/test_udp_traceroute.c src/platform/unix.c src/rdns.c)
+add_executable(test_udp_traceroute tests/test_udp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c)
 target_include_directories(test_udp_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(test_udp_traceroute PRIVATE packetsonde_lib)

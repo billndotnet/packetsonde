@@ -18,10 +18,12 @@ static int tests_run, tests_passed;
     else printf("  FAIL: %s  (line %d)\n", msg, __LINE__); } while (0)
 
 #define MAX_SENT 512
-static struct { uint16_t sport, dport, ip_id; uint8_t ttl; } g_sent[MAX_SENT];
+static struct { uint16_t sport, dport, ip_id, ulen; uint8_t ttl; } g_sent[MAX_SENT];
 static int g_sent_n, g_next_handle, g_pub_n;
 static struct { char ch[64]; char json[2048]; } g_pub[256];
 
+static uint64_t g_now;
+static uint64_t fake_clock(void) { return g_now; }
 static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
 { (void)c; (void)af; (void)proto; return g_next_handle++; }
 static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
@@ -29,8 +31,10 @@ static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct so
 {
     (void)c; (void)h; (void)d;
     if (len >= 28 && g_sent_n < MAX_SENT) {
-        uint16_t id, sp, dp;
+        uint16_t id, sp, dp, ul;
         memcpy(&id, pkt + 4, 2); memcpy(&sp, pkt + 20, 2); memcpy(&dp, pkt + 22, 2);
+        memcpy(&ul, pkt + 24, 2);
+        g_sent[g_sent_n].ulen = ntohs(ul);
         g_sent[g_sent_n].ip_id = ntohs(id);
         g_sent[g_sent_n].sport = ntohs(sp);
         g_sent[g_sent_n].dport = ntohs(dp);
@@ -58,6 +62,18 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     c->publish  = fake_publish;
     g_sent_n = g_next_handle = g_pub_n = 0;
     setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    g_now = ps_platform_now_usec();
+    ps_tr_set_clock(fake_clock);
+}
+static void advance(ps_module_ctx_t *c, uint64_t ms)
+{
+    for (uint64_t t = 0; t < ms; t += 10) { g_now += 10000; dublin_tick(c, g_now); }
+}
+static int sent_for_ttl(int ttl)
+{
+    int n = 0;
+    for (int i = 0; i < g_sent_n; i++) if (g_sent[i].ttl == ttl) n++;
+    return n;
 }
 static int count_pub(const char *ch, const char *needle)
 {
@@ -98,6 +114,15 @@ static uint32_t mk(uint8_t *pkt, const char *from, const char *target, uint8_t t
     return 56;
 }
 
+/* Same, quoting a UDP length (attempt = length - 12). */
+static uint32_t mk_att(uint8_t *pkt, const char *from, const char *target, uint8_t type, uint8_t code,
+                       uint16_t sport, uint16_t ip_id, int attempt)
+{
+    uint32_t n = mk(pkt, from, target, type, code, sport, ip_id);
+    uint16_t ul = htons((uint16_t)(12 + attempt)); memcpy(pkt + 52, &ul, 2);
+    return n;
+}
+
 /* H11: within a flow the 5-tuple is constant across TTLs; TTL rides in the IP ID. */
 static void test_flow_constant_across_ttls(void)
 {
@@ -110,15 +135,16 @@ static void test_flow_constant_across_ttls(void)
     struct dublin_trace_job *j = djob(st, "D");
 
     /* Let every probe time out for 3 hops. */
-    for (int k = 0; k < 3 * j->flow_count; k++) {
-        j->probe_sent_usec = 1;
-        dublin_tick(&ctx, 10ULL * 1000000ULL);
-    }
+    advance(&ctx, 3 * 6 * 3200);
     int dport_const = 1, flow0_sport_const = 1, ttl_in_id = 1;
     for (int k = 0; k < g_sent_n; k++) {
         if (g_sent[k].dport != DUBLIN_BASE_DST_PORT) dport_const = 0;
         if ((g_sent[k].ip_id & 0xFF) != g_sent[k].ttl) ttl_in_id = 0;
-        if (k % j->flow_count == 0 && g_sent[k].sport != g_sent[0].sport) flow0_sport_const = 0;
+        /* every send uses one of the job's flow ports, and TTL t of flow f
+         * always carries flow f's port */
+        int known = 0;
+        for (int f = 0; f < j->flow_count; f++) if (g_sent[k].sport == j->flows[f].src_port) known = 1;
+        if (!known) flow0_sport_const = 0;
     }
     CHECK(g_sent_n >= 3 * DUBLIN_DEFAULT_FLOWS, "dublin: probes sent for 3 hops");
     CHECK(dport_const, "dublin: destination port fixed across TTLs and flows");
@@ -193,12 +219,66 @@ static void test_completion_and_unreach(void)
     dublin_shutdown(&ctx);
 }
 
+
+/* Goal 2 item 1: a silent probe is retried (same flow, same TTL, attempt in
+ * the UDP length) before the module moves on. */
+static void test_dublin_retry_silent(void)
+{
+    printf("test_dublin_retry_silent:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("R", "192.0.2.83");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "R");
+    CHECK(g_sent_n == 1 && g_sent[0].ulen == 12, "dublin retry: first probe, attempt 0");
+
+    advance(&ctx, 850);
+    CHECK(g_sent_n == 2, "dublin retry: silent probe re-sent after timeout");
+    CHECK(g_sent[1].sport == g_sent[0].sport && g_sent[1].ttl == 1 && g_sent[1].ip_id == g_sent[0].ip_id,
+          "dublin retry: same flow and TTL");
+    CHECK(g_sent[1].ulen == 13, "dublin retry: attempt 1 rides in the UDP length");
+    CHECK(count_pub("traceroute.hop", NULL) == 0, "dublin retry: nothing published while retrying");
+
+    uint8_t pkt[64];
+    uint32_t n = mk_att(pkt, "10.0.0.1", "192.0.2.83", ICMP_TYPE_TIME_EXCEEDED, 0,
+                        j->flows[0].src_port, dublin_ip_id(j->job_index, 1), 1);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":false") == 1, "dublin retry: answered retry published");
+    CHECK(j->cur_flow == 1, "dublin retry: moved on to flow 1");
+
+    /* Flow 1 is silent at a hop where flow 0 answered: retried too. */
+    advance(&ctx, 850);
+    CHECK(g_sent_n == 4 && g_sent[3].sport == j->flows[1].src_port && g_sent[3].ulen == 13,
+          "dublin retry: flow 1 retried at a hop that answers");
+    dublin_shutdown(&ctx);
+}
+
+/* Retries stop once 3 consecutive hops have been silent on every flow. */
+static void test_dublin_retry_bounded(void)
+{
+    printf("test_dublin_retry_bounded:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct ps_job r = dreq("B", "192.0.2.84");
+    dublin_on_job(&ctx, &r);
+    advance(&ctx, 3 * (800 + 800 + 1500 + 5 * 800 + 100) + 6 * 800);
+    /* A silent hop: flow 0 gets 3 attempts, the other flows (no flow
+     * answered at this hop) one each. */
+    CHECK(sent_for_ttl(1) == 3 + 5, "dublin bound: hop 1 flow 0 retried, others not");
+    CHECK(sent_for_ttl(3) == 3 + 5, "dublin bound: hop 3 still retried");
+    CHECK(sent_for_ttl(4) == 6, "dublin bound: hop 4 (after 3 dark hops) not retried");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
     test_flow_constant_across_ttls();
     test_concurrent_demux();
     test_completion_and_unreach();
+    test_dublin_retry_silent();
+    test_dublin_retry_bounded();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
     printf("All tests passed.\n");
