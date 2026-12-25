@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -37,6 +38,132 @@ static int tests_passed = 0;
         printf("  FAIL: %s  (line %d)\n", msg, __LINE__); \
     } \
 } while(0)
+
+
+/* ------------------------------------------------------------------ */
+/* Fake module context: drive the real state machine without sockets    */
+/* ------------------------------------------------------------------ */
+
+#define FAKE_MAX_PUB 256
+static struct { char channel[64]; char json[1024]; } g_pub[FAKE_MAX_PUB];
+static int g_pub_n;
+static int g_next_handle;
+
+static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return g_next_handle++; }
+static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
+                         const uint8_t *pkt, uint32_t len)
+{ (void)c; (void)h; (void)ttl; (void)d; (void)pkt; (void)len; return 0; }
+static int fake_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
+{
+    (void)c;
+    if (g_pub_n < FAKE_MAX_PUB) {
+        snprintf(g_pub[g_pub_n].channel, sizeof(g_pub[0].channel), "%s", ch);
+        size_t k = n < sizeof(g_pub[0].json) - 1 ? n : sizeof(g_pub[0].json) - 1;
+        memcpy(g_pub[g_pub_n].json, json, k);
+        g_pub[g_pub_n].json[k] = '\0';
+        g_pub_n++;
+    }
+    return 1;
+}
+
+static void fake_ctx_init(ps_module_ctx_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->create_raw_socket = fake_create_raw;
+    c->send_raw          = fake_send_raw;
+    c->publish           = fake_publish;
+    g_pub_n = 0;
+    g_next_handle = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);   /* no DNS in unit tests */
+}
+
+static int count_pub(const char *channel, const char *needle)
+{
+    int n = 0;
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].channel, channel) == 0 && (!needle || strstr(g_pub[i].json, needle)))
+            n++;
+    return n;
+}
+
+static struct trace_job *job_by_id(struct icmp_tr_state *st, const char *id)
+{
+    for (int i = 0; i < ICMP_TR_MAX_JOBS; i++)
+        if (st->jobs[i].active && strcmp(st->jobs[i].job_id, id) == 0) return &st->jobs[i];
+    return NULL;
+}
+
+/* Build an IPv4 ICMP time-exceeded quoting an echo request (id, seq) to target. */
+static uint32_t make_te_v4(uint8_t *pkt, const char *router, const char *target,
+                           uint8_t type, uint8_t code, uint16_t id, uint16_t seq)
+{
+    memset(pkt, 0, 56);
+    pkt[0] = 0x45; pkt[8] = 64; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a;
+    inet_pton(AF_INET, router, &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = type; pkt[21] = code;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_ICMP;
+    inet_pton(AF_INET, target, &a); memcpy(pkt + 44, &a, 4);
+    pkt[48] = ICMP_TYPE_ECHO_REQUEST;
+    uint16_t idn = htons(id), sn = htons(seq);
+    memcpy(pkt + 52, &idn, 2); memcpy(pkt + 54, &sn, 2);
+    return 56;
+}
+
+static struct ps_job make_job(const char *id, const char *dst, const char *method)
+{
+    struct ps_job j;
+    memset(&j, 0, sizeof(j));
+    snprintf(j.job_id, sizeof(j.job_id), "%s", id);
+    snprintf(j.destination, sizeof(j.destination), "%s", dst);
+    snprintf(j.method, sizeof(j.method), "%s", method);
+    j.max_hops = 30;
+    j.af = 4;
+    return j;
+}
+
+/* Review H8: two concurrent Paris jobs to one destination must not share an
+ * ICMP id, and each must receive its own replies. */
+static void test_paris_same_destination_concurrent(void)
+{
+    printf("test_paris_same_destination_concurrent:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    CHECK(tr_init(&ctx) == 0, "paris2: init");
+    struct icmp_tr_state *st = ctx.userdata;
+
+    struct ps_job a = make_job("A", "192.0.2.9", "paris");
+    struct ps_job b = make_job("B", "192.0.2.9", "paris");
+    CHECK(tr_on_job(&ctx, &a) == 0 && tr_on_job(&ctx, &b) == 0, "paris2: both jobs start");
+    struct trace_job *ja = job_by_id(st, "A"), *jb = job_by_id(st, "B");
+    CHECK(ja && jb, "paris2: both jobs active");
+    CHECK(ja->paris_id != jb->paris_id, "paris2: distinct ICMP ids for same destination");
+
+    /* Re-trace stability: a lone Paris job to a destination keeps the
+     * per-destination id (same as job A got). */
+    uint16_t a_id = ja->paris_id;
+
+    /* Hop 1 replies for B only. */
+    uint8_t pkt[64];
+    uint32_t n = make_te_v4(pkt, "10.0.0.1", "192.0.2.9", ICMP_TYPE_TIME_EXCEEDED, 0, jb->paris_id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(jb->win[0].replied == 1, "paris2: B's reply recorded on B");
+    CHECK(ja->win[0].replied == 0, "paris2: B's reply NOT stolen by A");
+
+    n = make_te_v4(pkt, "10.0.0.2", "192.0.2.9", ICMP_TYPE_TIME_EXCEEDED, 0, ja->paris_id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(ja->win[0].replied == 1 && strcmp(ja->win[0].addr, "10.0.0.2") == 0,
+          "paris2: A's reply recorded on A");
+
+    /* Finish A and start C to the same destination: C reuses A's stable id
+     * as long as it doesn't collide with still-active B. */
+    memset(ja, 0, sizeof(*ja));
+    struct ps_job c = make_job("C", "192.0.2.9", "paris");
+    CHECK(tr_on_job(&ctx, &c) == 0, "paris2: third job starts");
+    CHECK(job_by_id(st, "C")->paris_id == a_id, "paris2: per-destination id reused when free");
+
+    tr_shutdown(&ctx);
+}
 
 /* ------------------------------------------------------------------ */
 /* Test 1: ICMPv4 checksum validity                                     */
@@ -254,6 +381,115 @@ static void test_truncated_packets(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+
+/* Review H12: ICMP destination-unreachable quoting our probe ends the trace
+ * at that hop, with the responder address and the ICMP type/code. */
+static void test_unreachable_ends_trace(void)
+{
+    printf("test_unreachable_ends_trace:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+
+    struct ps_job a = make_job("U", "192.0.2.50", "icmp");
+    CHECK(tr_on_job(&ctx, &a) == 0, "unreach: job starts");
+    struct trace_job *j = job_by_id(st, "U");
+    uint16_t id = j->probe_id;
+
+    uint8_t pkt[64];
+    uint32_t n = make_te_v4(pkt, "10.0.0.1", "192.0.2.50", ICMP_TYPE_TIME_EXCEEDED, 0, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    /* Hop 2: firewall says admin-prohibited (type 3 code 13). */
+    n = make_te_v4(pkt, "10.0.0.254", "192.0.2.50", ICMP_TYPE_DEST_UNREACH, 13, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+
+    /* Hops 3-4 never answer, but the trace must end now, not wait or go on. */
+    CHECK(job_by_id(st, "U") == NULL, "unreach: job finished immediately");
+    CHECK(count_pub("traceroute.hop", NULL) == 2, "unreach: exactly 2 hops published");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"10.0.0.254\"") == 1, "unreach: hop 2 has responder address");
+    CHECK(count_pub("traceroute.hop", "\"reply_kind\":\"unreachable\"") == 1, "unreach: reply_kind=unreachable");
+    CHECK(count_pub("traceroute.hop", "\"icmp_type\":3,\"icmp_code\":13") == 1, "unreach: icmp type/code");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":false") == 2, "unreach: hop not reported as filtered");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":false") == 1, "unreach: complete not reached");
+    CHECK(count_pub("traceroute.complete", "\"hop_count\":2") == 1, "unreach: hop_count=2");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"unreachable\"") == 1, "unreach: reason=unreachable");
+    tr_shutdown(&ctx);
+
+    /* Unreachable from the destination itself counts as reached. */
+    fake_ctx_init(&ctx); tr_init(&ctx); st = ctx.userdata;
+    struct ps_job b = make_job("V", "192.0.2.51", "icmp");
+    tr_on_job(&ctx, &b);
+    j = job_by_id(st, "V"); id = j->probe_id;
+    n = make_te_v4(pkt, "192.0.2.51", "192.0.2.51", ICMP_TYPE_DEST_UNREACH, 10, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "unreach: from destination => reached");
+    tr_shutdown(&ctx);
+}
+
+/* Review H9: v6 hops must carry the responder address. The worker prefixes
+ * each v6 raw response with a synthetic IPv6 header (priv_protocol.h); feed
+ * exactly that shape through tr_on_response. */
+#include "priv_protocol.h"
+static uint32_t make_v6_reply(uint8_t *out, const char *from, const char *target,
+                              uint8_t type, uint16_t id, uint16_t seq)
+{
+    uint8_t icmp[8 + 40 + 8];
+    uint32_t ilen;
+    memset(icmp, 0, sizeof(icmp));
+    icmp[0] = type;
+    if (type == ICMPV6_TYPE_ECHO_REPLY) {
+        uint16_t idn = htons(id), sn = htons(seq);
+        memcpy(icmp + 4, &idn, 2); memcpy(icmp + 6, &sn, 2);
+        ilen = 8;
+    } else {
+        uint8_t *in6 = icmp + 8;
+        in6[0] = 0x60; in6[6] = 58;
+        struct in6_addr t6; inet_pton(AF_INET6, target, &t6); memcpy(in6 + 24, &t6, 16);
+        uint8_t *ie = in6 + 40;
+        ie[0] = ICMPV6_TYPE_ECHO_REQUEST;
+        uint16_t idn = htons(id), sn = htons(seq);
+        memcpy(ie + 4, &idn, 2); memcpy(ie + 6, &sn, 2);
+        ilen = sizeof(icmp);
+    }
+    struct in6_addr f6; inet_pton(AF_INET6, from, &f6);
+    ps_priv_build_v6_synth_hdr(out, &f6, 58, (uint16_t)ilen);
+    memcpy(out + PS_PRIV_V6_SYNTH_HDR_LEN, icmp, ilen);
+    return PS_PRIV_V6_SYNTH_HDR_LEN + ilen;
+}
+
+static void test_ipv6_hop_address(void)
+{
+    printf("test_ipv6_hop_address:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("V6", "2001:db8::50", "icmp6");
+    r.af = 6;
+    CHECK(tr_on_job(&ctx, &r) == 0, "v6: job starts");
+    struct trace_job *j = job_by_id(st, "V6");
+    CHECK(j && j->af == AF_INET6, "v6: job is IPv6");
+    uint16_t id = j->probe_id;
+
+    uint8_t pkt[128];
+    uint32_t n = make_v6_reply(pkt, "2001:db8::1", "2001:db8::50", ICMPV6_TYPE_TIME_EXCEEDED, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock6);
+    CHECK(j->win[0].replied && strcmp(j->win[0].addr, "2001:db8::1") == 0, "v6: hop 1 address from synthetic header");
+
+    /* Echo reply from someone other than the destination is rejected now
+     * that the source is known. */
+    n = make_v6_reply(pkt, "2001:db8::bad", "", ICMPV6_TYPE_ECHO_REPLY, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock6);
+    CHECK(!j->win[1].replied, "v6: echo reply from non-destination ignored");
+
+    n = make_v6_reply(pkt, "2001:db8::50", "", ICMPV6_TYPE_ECHO_REPLY, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock6);
+    CHECK(job_by_id(st, "V6") == NULL, "v6: destination echo reply completes job");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"2001:db8::1\"") == 1, "v6: hop 1 published with address");
+    CHECK(count_pub("traceroute.hop", "unknown") == 0, "v6: no 'unknown' addresses");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "v6: reached");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -263,6 +499,9 @@ int main(void)
     test_parse_echo_reply_v4();
     test_foreign_icmp_ignored();
     test_truncated_packets();
+    test_paris_same_destination_concurrent();
+    test_unreachable_ends_trace();
+    test_ipv6_hop_address();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

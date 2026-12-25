@@ -159,6 +159,26 @@ static uint16_t tcp_probe_checksum_v4(uint32_t src_addr,
  *
  * buf must be at least 40 bytes. Returns 40 on success, 0 on error.
  */
+/* Local source address the kernel would use toward dst (connected UDP
+ * socket: route lookup only, nothing sent, no privileges). 0 if unknown. */
+static uint32_t tcp_probe_learn_src4(const struct sockaddr_in *dst, uint16_t port)
+{
+    uint32_t src = 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in d = *dst;
+    d.sin_family = AF_INET;
+    d.sin_port   = htons(port ? port : 9);
+    if (connect(fd, (struct sockaddr *)&d, sizeof(d)) == 0) {
+        struct sockaddr_in me;
+        socklen_t ml = sizeof(me);
+        if (getsockname(fd, (struct sockaddr *)&me, &ml) == 0)
+            src = me.sin_addr.s_addr;
+    }
+    close(fd);
+    return src;
+}
+
 static uint32_t build_syn_probe_v4(uint8_t *buf, size_t bufsz,
                                     const struct sockaddr_in *dst,
                                     uint16_t src_port,
@@ -180,7 +200,11 @@ static uint32_t build_syn_probe_v4(uint8_t *buf, size_t bufsz,
     iph->ip_ttl = TCP_PROBE_TTL;
     iph->ip_p   = IPPROTO_TCP;
     iph->ip_dst = dst->sin_addr;
-    /* ip_src left 0 — kernel fills it */
+    /* The kernel fills ip_src only when 0 and never fixes the TCP checksum
+     * under IP_HDRINCL, so set the real source and checksum over it (review
+     * H10). Unknown source (0) keeps the old behaviour. */
+    uint32_t src_be = tcp_probe_learn_src4(dst, dst_port);
+    iph->ip_src.s_addr = src_be;
 
     /* ---- TCP header (20 bytes) ---- */
     uint8_t *tcp = buf + 20;
@@ -197,8 +221,7 @@ static uint32_t build_syn_probe_v4(uint8_t *buf, size_t bufsz,
     uint16_t win = htons(65535);
     memcpy(tcp + 14, &win, 2);   /* window size */
 
-    /* TCP checksum (src IP = 0; kernel recalculates on Linux) */
-    uint16_t cksum = tcp_probe_checksum_v4(0, dst->sin_addr.s_addr, tcp, 20);
+    uint16_t cksum = tcp_probe_checksum_v4(src_be, dst->sin_addr.s_addr, tcp, 20);
     memcpy(tcp + 16, &cksum, 2);
 
     return 40;

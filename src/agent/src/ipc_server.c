@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* struct ucred for SO_PEERCRED */
+#endif
 #include "ipc_server.h"
 #include "log.h"
 #include "agent_transport.h"   /* ps_at_* mTLS helpers (pulls in keystore.h + openssl) */
@@ -279,8 +282,10 @@ int ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte)
                 return -1;
             }
 
-            /* Grow payload buffer if needed */
-            if (r->payload_len > r->payload_cap) {
+            /* Grow payload buffer if needed. Always allocate on the first
+             * frame, even when payload_len == 0, so the callback is never
+             * handed payload == NULL (handlers treat it as a C string). */
+            if (!r->payload || r->payload_len > r->payload_cap) {
                 free(r->payload);
                 r->payload = malloc(r->payload_len + 1);
                 if (!r->payload) {
@@ -300,7 +305,7 @@ int ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte)
              * channel[], which would hand the callback an empty channel and
              * silently break every empty-payload request (query.hosts, etc.). */
             if (r->payload_len == 0) {
-                if (r->payload) r->payload[0] = '\0';
+                r->payload[0] = '\0';
                 r->state       = PS_FRAME_CH_LEN;
                 r->len_pos     = 0;
                 r->channel_pos = 0;
@@ -335,9 +340,58 @@ int ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte)
  * IPC server — AF_UNIX SOCK_STREAM
  * -------------------------------------------------------------------------*/
 
+int ps_ipc_peer_uid(int fd, uint32_t *uid_out)
+{
+#if defined(__linux__)
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 ||
+        len != sizeof(cred))
+        return -1;
+    *uid_out = (uint32_t)cred.uid;
+    return 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+      defined(__NetBSD__) || defined(__DragonFly__)
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(fd, &uid, &gid) < 0) return -1;
+    *uid_out = (uint32_t)uid;
+    return 0;
+#else
+    (void)fd; (void)uid_out;
+    return -1;   /* unknown platform: fail closed */
+#endif
+}
+
+int ps_ipc_server_uid_allowed(const struct ps_ipc_server *srv, uint32_t uid)
+{
+    if (!srv->peer_check) return 1;
+    for (int i = 0; i < srv->allowed_uid_count; i++)
+        if (srv->allowed_uids[i] == uid) return 1;
+    return 0;
+}
+
+static void ipc_allow_uid(struct ps_ipc_server *srv, uint32_t uid)
+{
+    for (int i = 0; i < srv->allowed_uid_count; i++)
+        if (srv->allowed_uids[i] == uid) return;
+    if (srv->allowed_uid_count < PS_IPC_MAX_ALLOWED_UIDS)
+        srv->allowed_uids[srv->allowed_uid_count++] = uid;
+}
+
 int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
                         ps_ipc_on_frame_fn on_frame, void *userdata)
 {
+    return ps_ipc_server_init_ex(srv, socket_path, on_frame, userdata, NULL);
+}
+
+int ps_ipc_server_init_ex(struct ps_ipc_server *srv, const char *socket_path,
+                           ps_ipc_on_frame_fn on_frame, void *userdata,
+                           const struct ps_ipc_unix_opts *opts)
+{
+    struct ps_ipc_unix_opts defaults = { .world_access = 0, .client_uid = -1 };
+    if (!opts) opts = &defaults;
+
     memset(srv, 0, sizeof(*srv));
     srv->listen_fd     = -1;
     srv->tcp_listen_fd = -1;
@@ -347,6 +401,13 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
 
     for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++)
         srv->clients[i].fd = -1;
+
+    /* Peer policy: root, ourselves, and the optional configured client. */
+    srv->peer_check = opts->world_access ? 0 : 1;
+    ipc_allow_uid(srv, 0);
+    ipc_allow_uid(srv, (uint32_t)geteuid());
+    if (opts->client_uid >= 0)
+        ipc_allow_uid(srv, (uint32_t)opts->client_uid);
 
     /* The Unix domain socket is optional. A TCP-only deployment (UE client over
      * mTLS TCP) passes a NULL/empty/"none" path to skip binding it entirely --
@@ -402,8 +463,14 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
     if (unlink(socket_path) == 0)
         ps_warn("ipc_server_init: removed stale socket '%s'", socket_path);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ps_error("ipc_server_init: bind() failed: %s", strerror(errno));
+    /* Create the node owner-only from the start: a umask during bind() means
+     * there is no window where another user could connect before chmod. */
+    mode_t old_umask = umask(0177);
+    int brc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    int berr = errno;
+    umask(old_umask);
+    if (brc < 0) {
+        ps_error("ipc_server_init: bind() failed: %s", strerror(berr));
         close(fd);
         return -1;
     }
@@ -414,13 +481,32 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
         return -1;
     }
 
-    /* Make socket world-accessible so unprivileged UI processes can connect.
-     * The agent drops privs after creating the socket — the UI runs as the
-     * normal user and needs permission to connect. */
-    chmod(socket_path, 0666);
+    /* Access control. main() creates this socket BEFORE dropping privileges,
+     * so when started as root we can hand the node to the configured client
+     * user. Connecting to an AF_UNIX socket needs write permission on the
+     * node, so 0600 + owner = client is the filesystem gate; the peer-uid
+     * check in ipc_accept_client() is the authoritative gate. */
+    if (opts->world_access) {
+        chmod(socket_path, 0666);
+        ps_warn("ipc_server: socket_access=world -- %s is mode 0666 with NO peer "
+                "authentication; any local user can control this agent",
+                socket_path);
+    } else if (opts->client_uid >= 0 && (uid_t)opts->client_uid != geteuid()) {
+        if (geteuid() == 0 &&
+            chown(socket_path, (uid_t)opts->client_uid, (gid_t)-1) == 0) {
+            ps_info("ipc_server: socket owner uid %ld, mode 0600", opts->client_uid);
+        } else {
+            /* Not root (e.g. systemd User=): cannot chown. Open the node so the
+             * client can reach accept(); the uid check still rejects others. */
+            chmod(socket_path, 0666);
+            ps_info("ipc_server: cannot chown socket to uid %ld; node is 0666 and "
+                    "access is enforced by peer-uid check", opts->client_uid);
+        }
+    }
 
     srv->listen_fd = fd;
-    ps_info("ipc_server: listening on %s", socket_path);
+    ps_info("ipc_server: listening on %s (peer uid check %s)", socket_path,
+            srv->peer_check ? "on" : "OFF");
     return 0;
 }
 
@@ -441,7 +527,15 @@ int ps_ipc_server_add_tcp(struct ps_ipc_server *srv,
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     if (bind_addr && bind_addr[0] != '\0') {
-        inet_pton(AF_INET, bind_addr, &addr.sin_addr);
+        /* An interface name, hostname or IPv6 literal used to leave sin_addr
+         * zeroed, i.e. silently bind INADDR_ANY on every interface while the
+         * log echoed the operator's string (review H13). Refuse instead. */
+        if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1) {
+            ps_error("ipc_server_add_tcp: bind address '%s' is not an IPv4 literal; "
+                     "refusing to fall back to 0.0.0.0", bind_addr);
+            close(fd);
+            return -1;
+        }
     } else {
         addr.sin_addr.s_addr = INADDR_ANY;
     }
@@ -580,6 +674,21 @@ static int ipc_accept_client(struct ps_ipc_server *srv)
         return -1;
     }
 
+    /* Peer authentication (fail closed if the kernel can't tell us). */
+    if (srv->peer_check) {
+        uint32_t uid = 0;
+        if (ps_ipc_peer_uid(cfd, &uid) != 0) {
+            ps_warn("ipc_server: cannot determine peer uid, rejecting connection");
+            close(cfd);
+            return -1;
+        }
+        if (!ps_ipc_server_uid_allowed(srv, uid)) {
+            ps_warn("ipc_server: rejecting Unix client uid %u (not authorized)", uid);
+            close(cfd);
+            return -1;
+        }
+    }
+
     /* Non-blocking so a stuck client can't block the agent on a broadcast write
      * (mirrors the TCP path). */
     {
@@ -617,11 +726,29 @@ static void ipc_drop_client(struct ps_ipc_server *srv, int slot)
         close(srv->clients[slot].fd);
     }
     srv->clients[slot].fd = -1;
+    srv->clients[slot].dead = 0;
     srv->client_count--;
+}
+
+/* Called from write paths that can run inside an on_frame callback
+ * (broadcast / send_to). Freeing the client here would free the very
+ * reader payload the callback is still parsing (review H1), so only mark
+ * it; ps_ipc_server_poll() reaps it on its next call. */
+static void ipc_mark_dead(struct ps_ipc_server *srv, int slot)
+{
+    if (srv->clients[slot].fd >= 0 && !srv->clients[slot].dead) {
+        ps_info("ipc_server: client write failed (slot %d), dropping at next poll", slot);
+        srv->clients[slot].dead = 1;
+    }
 }
 
 int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
 {
+    /* Reap clients whose writes failed since the last poll. */
+    for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++)
+        if (srv->clients[i].fd >= 0 && srv->clients[i].dead)
+            ipc_drop_client(srv, i);
+
     /* Build pollfd array: listen fds first, then active clients */
     struct pollfd fds[PS_IPC_MAX_CLIENTS + 2]; /* +2 for unix + tcp listeners */
     int slot_map[PS_IPC_MAX_CLIENTS];
@@ -730,7 +857,7 @@ int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
         int slot    = slot_map[j];
         struct ps_ipc_client *c = &srv->clients[slot];
 
-        if (c->fd < 0) continue;  /* dropped earlier this pass */
+        if (c->fd < 0 || c->dead) continue;  /* dropped / failed earlier this pass */
 
         short re = fds[pfd_idx].revents;
         if (re & (POLLHUP | POLLERR)) {
@@ -770,6 +897,9 @@ int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
                                       c->reader.payload, c->reader.payload_len,
                                       srv->userdata);
                     }
+                    /* The handler's writes may have failed this client:
+                     * stop feeding it (it is reaped at the next poll). */
+                    if (c->dead) { dropped = 1; break; }
                 } else if (fr < 0) {
                     ps_warn("ipc_server: frame error on slot %d, dropping client", slot);
                     ipc_drop_client(srv, slot);
@@ -805,10 +935,10 @@ int ps_ipc_server_broadcast(struct ps_ipc_server *srv,
 
     int sent = 0;
     for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++) {
-        if (srv->clients[i].fd < 0) continue;
+        if (srv->clients[i].fd < 0 || srv->clients[i].dead) continue;
         if (ipc_client_write_all(&srv->clients[i], buf, (size_t)frame_len) != 0) {
             ps_warn("ipc_server_broadcast: write to slot %d failed", i);
-            ipc_drop_client(srv, i);
+            ipc_mark_dead(srv, i);
         } else {
             sent++;
         }
@@ -842,8 +972,11 @@ int ps_ipc_server_send_to(struct ps_ipc_server *srv, int client_fd,
      * back to a plaintext write if it has already been dropped. */
     struct ps_ipc_client *c = ipc_find_by_fd(srv, client_fd);
     int rc;
-    if (c) {
+    if (c && c->dead) {
+        rc = -1;
+    } else if (c) {
         rc = ipc_client_write_all(c, buf, (size_t)frame_len);
+        if (rc != 0) ipc_mark_dead(srv, (int)(c - srv->clients));
     } else {
         struct ps_ipc_client tmp = { .fd = client_fd, .ssl = NULL };
         rc = ipc_client_write_all(&tmp, buf, (size_t)frame_len);

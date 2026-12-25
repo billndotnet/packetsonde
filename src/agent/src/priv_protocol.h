@@ -177,4 +177,30 @@ static inline size_t ps_priv_encode_activity(uint8_t *buf, size_t bufsz,
     return total;
 }
 
+/*
+ * IPv6 raw sockets never deliver the IPv6 header (RFC 3542), so the source
+ * address of an ICMPv6 reply is only available from recvfrom(). The worker
+ * therefore prefixes every RAW_RESPONSE from an AF_INET6 raw socket with this
+ * 40-byte synthetic IPv6 header: version 6, payload length, next header =
+ * the socket protocol, hop limit 0, src = the sender, dst = ::. Modules detect
+ * it by version nibble 6 on a v6 socket and take the source from bytes 8..23
+ * (review H9). Returns 40, or 0 if out is NULL.
+ */
+#define PS_PRIV_V6_SYNTH_HDR_LEN 40
+static inline size_t ps_priv_build_v6_synth_hdr(uint8_t *out,
+                                                const struct in6_addr *src,
+                                                uint8_t next_hdr,
+                                                uint16_t payload_len)
+{
+    if (!out) return 0;
+    memset(out, 0, PS_PRIV_V6_SYNTH_HDR_LEN);
+    out[0] = 0x60;
+    out[4] = (uint8_t)(payload_len >> 8);
+    out[5] = (uint8_t)(payload_len & 0xFF);
+    out[6] = next_hdr;
+    out[7] = 0;
+    memcpy(out + 8, src, 16);
+    return PS_PRIV_V6_SYNTH_HDR_LEN;
+}
+
 #endif /* PS_PRIV_PROTOCOL_H */

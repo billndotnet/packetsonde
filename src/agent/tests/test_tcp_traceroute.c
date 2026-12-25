@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -327,6 +328,166 @@ static void test_truncated_icmp_rejected(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+
+/* ------------------------------------------------------------------ */
+/* Review H10: the SYN on the wire must carry a checksum that is valid  */
+/* for the source address in its IP header, and replies are validated.  */
+/* ------------------------------------------------------------------ */
+
+static int verify_wire_tcp_checksum(const uint8_t *pkt)
+{
+    uint8_t pseudo[12 + 20];
+    memcpy(pseudo, pkt + 12, 4);           /* ip_src as sent */
+    memcpy(pseudo + 4, pkt + 16, 4);       /* ip_dst */
+    pseudo[8] = 0; pseudo[9] = IPPROTO_TCP;
+    uint16_t tlen = htons(20); memcpy(pseudo + 10, &tlen, 2);
+    memcpy(pseudo + 12, pkt + 20, 20);
+    uint32_t sum = 0;
+    for (int i = 0; i < 32; i += 2) { uint16_t w; memcpy(&w, pseudo + i, 2); sum += w; }
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return sum == 0xffff;
+}
+
+static void test_wire_probe_checksum(void)
+{
+    printf("test_wire_probe_checksum:\n");
+    struct sockaddr_in dst; memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    inet_pton(AF_INET, "93.184.216.34", &dst.sin_addr);
+    struct in_addr src; inet_pton(AF_INET, "192.168.1.100", &src);
+    uint8_t pkt[64];
+    CHECK(build_tcpv4_probe(pkt, sizeof(pkt), 5, &dst, &src, 0x5053, 443, 5) == 40,
+          "wire_probe: built");
+    struct in_addr ip_src; memcpy(&ip_src, pkt + 12, 4);
+    CHECK(ip_src.s_addr == src.s_addr, "wire_probe: ip_src set to learned source");
+    CHECK(verify_wire_tcp_checksum(pkt), "wire_probe: TCP checksum valid for header's ip_src");
+}
+
+static void test_learn_src_loopback(void)
+{
+    printf("test_learn_src_loopback:\n");
+    struct sockaddr_in dst; memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    inet_pton(AF_INET, "127.0.0.1", &dst.sin_addr);
+    struct in_addr src;
+    CHECK(tcp_tr_learn_src4(&dst, 443, &src) == 0, "learn_src: connected-UDP lookup succeeds");
+    char b[32]; inet_ntop(AF_INET, &src, b, sizeof(b));
+    CHECK(strcmp(b, "127.0.0.1") == 0, "learn_src: loopback source for loopback destination");
+}
+
+#define TFAKE_MAX 64
+static struct { char ch[64]; char json[1024]; } g_tpub[TFAKE_MAX];
+static int g_tpub_n, g_thandle;
+static uint8_t g_last_pkt[64];
+static int t_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return g_thandle++; }
+static int t_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
+                      const uint8_t *pkt, uint32_t len)
+{ (void)c; (void)h; (void)ttl; (void)d; if (len <= sizeof(g_last_pkt)) memcpy(g_last_pkt, pkt, len); return 0; }
+static int t_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
+{
+    (void)c;
+    if (g_tpub_n < TFAKE_MAX) {
+        snprintf(g_tpub[g_tpub_n].ch, sizeof(g_tpub[0].ch), "%s", ch);
+        size_t k = n < sizeof(g_tpub[0].json) - 1 ? n : sizeof(g_tpub[0].json) - 1;
+        memcpy(g_tpub[g_tpub_n].json, json, k); g_tpub[g_tpub_n].json[k] = '\0';
+        g_tpub_n++;
+    }
+    return 1;
+}
+
+static uint32_t mk_tcp_reply(uint8_t *pkt, const char *from, uint16_t our_port, uint8_t flags, uint32_t ack)
+{
+    memset(pkt, 0, 40);
+    pkt[0] = 0x45; pkt[9] = IPPROTO_TCP;
+    struct in_addr a; inet_pton(AF_INET, from, &a); memcpy(pkt + 12, &a, 4);
+    uint16_t sp = htons(443), dp = htons(our_port);
+    memcpy(pkt + 20, &sp, 2); memcpy(pkt + 22, &dp, 2);
+    uint32_t ak = htonl(ack); memcpy(pkt + 28, &ak, 4);
+    pkt[32] = 0x50; pkt[33] = flags;
+    return 40;
+}
+
+static void test_synack_validation(void)
+{
+    printf("test_synack_validation:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "T");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    CHECK(tcp_tr_on_job(&ctx, &r) == 0, "synack: job starts");
+    struct tcp_trace_job *j = &st->jobs[0];
+    CHECK(j->active && j->src4.s_addr != 0, "synack: source address learned");
+    CHECK(verify_wire_tcp_checksum(g_last_pkt), "synack: SYN sent with valid checksum");
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+
+    uint8_t pkt[64];
+    /* RST|ACK from a third party to our port: ignored. */
+    uint32_t n = mk_tcp_reply(pkt, "198.51.100.9", port, TCP_FLAG_RST | TCP_FLAG_ACK, 2);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
+    CHECK(j->active && !j->reached, "synack: RST from non-destination ignored");
+    /* SYN-ACK from destination with wrong ack: ignored. */
+    n = mk_tcp_reply(pkt, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 77);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
+    CHECK(j->active && !j->reached, "synack: wrong ack ignored");
+    /* SYN-ACK from destination acking seq (=hop 1) + 1: reached. */
+    n = mk_tcp_reply(pkt, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
+    CHECK(!st->jobs[0].active, "synack: valid SYN-ACK completes the job");
+    int reached = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"reached_destination\":true")) reached = 1;
+    CHECK(reached, "synack: reached_destination true");
+    tcp_tr_shutdown(&ctx);
+}
+
+/* Review H12: ICMP admin-prohibited quoting our SYN ends the TCP trace. */
+static void test_tcp_unreachable_ends_trace(void)
+{
+    printf("test_tcp_unreachable_ends_trace:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "TU");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.2");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+
+    uint8_t pkt[56]; memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a; inet_pton(AF_INET, "10.7.7.7", &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = 3; pkt[21] = 13;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_TCP;
+    inet_pton(AF_INET, "127.0.0.2", &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(port), dp = htons(443); uint32_t sq = htonl(1);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2); memcpy(pkt + 52, &sq, 4);
+    tcp_tr_on_response(&ctx, pkt, sizeof(pkt), 0, st->icmp_sock4);
+
+    CHECK(!st->jobs[0].active, "tcp unreach: job ends at the prohibiting hop");
+    int kind = 0, reason = 0;
+    for (int i = 0; i < g_tpub_n; i++) {
+        if (strstr(g_tpub[i].json, "\"reply_kind\":\"unreachable\"")) kind = 1;
+        if (strstr(g_tpub[i].json, "\"reason\":\"unreachable\"")) reason = 1;
+    }
+    CHECK(kind, "tcp unreach: hop annotated reply_kind=unreachable");
+    CHECK(reason, "tcp unreach: complete reason=unreachable");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -336,6 +497,10 @@ int main(void)
     test_parse_synack_response();
     test_parse_rst_response();
     test_truncated_icmp_rejected();
+    test_wire_probe_checksum();
+    test_learn_src_loopback();
+    test_synack_validation();
+    test_tcp_unreachable_ends_trace();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

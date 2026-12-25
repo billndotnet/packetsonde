@@ -4,9 +4,10 @@
  * Replaces the Python+nmap agent. Supports IPv4 and IPv6.
  * Up to 8 concurrent trace jobs, 3 probes per hop, 3-second timeout.
  *
- * Probe identifier: per-trace unique ICMP id (classic) or per-destination
- *   paris_id (Paris). Each trace/process accepts only replies bearing its own
- *   id, so concurrent traceroute processes don't capture each other's replies.
+ * Probe identifier: per-trace unique ICMP id (classic) or paris_id (Paris:
+ *   per-destination hash, bumped to a free value if another ACTIVE job already
+ *   uses it). Each trace accepts only replies bearing its own id, so
+ *   concurrent traces don't capture each other's replies.
  * Sequence number: hop number (1-based).
  */
 
@@ -28,6 +29,7 @@
 
 #include "packetsonde/module_api.h"
 #include "json.h"
+#include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
 
@@ -51,9 +53,11 @@
 
 /* ICMP type values not always in system headers */
 #define ICMP_TYPE_ECHO_REPLY      0
+#define ICMP_TYPE_DEST_UNREACH    3
 #define ICMP_TYPE_TIME_EXCEEDED   11
 #define ICMP_TYPE_ECHO_REQUEST    8
 
+#define ICMPV6_TYPE_DEST_UNREACH  1
 #define ICMPV6_TYPE_ECHO_REPLY    129
 #define ICMPV6_TYPE_ECHO_REQUEST  128
 #define ICMPV6_TYPE_TIME_EXCEEDED 3
@@ -88,6 +92,8 @@ struct trace_job {
         int    sent;              /* a probe was sent for this TTL */
         int    replied;           /* a reply arrived for it */
         int    is_dest;           /* the reply was an echo reply (destination reached at this TTL) */
+        int    unreach;           /* the reply was ICMP destination-unreachable: path ends here */
+        uint8_t icmp_type, icmp_code; /* of the reply (meaningful when replied) */
         double rtt_ms;
         char   addr[64];          /* responding hop address ("" = silent) */
     } win[ICMP_TR_WINDOW];
@@ -345,7 +351,10 @@ static uint32_t build_icmpv6_probe_paris(uint8_t *buf, size_t bufsz,
  */
 struct icmp_parse_result {
     int      valid;
-    int      is_time_exceeded;   /* 1 = TTL expired, 0 = echo reply */
+    int      is_time_exceeded;   /* 1 = TTL expired, 0 = echo reply / unreachable */
+    int      is_unreach;         /* 1 = destination unreachable (v4 type 3, v6 type 1) quoting our probe */
+    uint8_t  icmp_type;
+    uint8_t  icmp_code;
     uint16_t id;
     uint16_t seq;
     char     src_addr[64];       /* source address of the ICMP response */
@@ -383,6 +392,9 @@ static struct icmp_parse_result parse_icmpv4_response(const uint8_t *pkt,
     uint8_t type = icmp[0];
     uint8_t code = icmp[1];
 
+    res.icmp_type = type;
+    res.icmp_code = code;
+
     if (type == ICMP_TYPE_ECHO_REPLY) {
         /* Echo reply — id and seq are directly in this ICMP message */
         uint16_t id, seq;
@@ -395,7 +407,11 @@ static struct icmp_parse_result parse_icmpv4_response(const uint8_t *pkt,
         return res;
     }
 
-    if (type == ICMP_TYPE_TIME_EXCEEDED && code == 0) {
+    if ((type == ICMP_TYPE_TIME_EXCEEDED && code == 0) ||
+        type == ICMP_TYPE_DEST_UNREACH) {
+        /* Destination unreachable (net/host/protocol/admin-prohibited, ...)
+         * quotes the probe exactly like time-exceeded does; it is the
+         * definitive end of the path (review H12). */
         /*
          * Time Exceeded — the original IP packet is embedded at icmp+8.
          * We need: outer_ip_header (ip_hl) + 8 (ICMP TE header) +
@@ -421,7 +437,8 @@ static struct icmp_parse_result parse_icmpv4_response(const uint8_t *pkt,
         memcpy(&seq, inner_icmp + 6, 2);
         res.id  = ntohs(id);
         res.seq = ntohs(seq);
-        res.is_time_exceeded = 1;
+        res.is_time_exceeded = (type == ICMP_TYPE_TIME_EXCEEDED);
+        res.is_unreach       = (type == ICMP_TYPE_DEST_UNREACH);
         res.valid = 1;
         return res;
     }
@@ -448,6 +465,8 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
     if (len < 8) return res;
 
     uint8_t type = pkt[0];
+    res.icmp_type = type;
+    res.icmp_code = pkt[1];
 
     if (type == ICMPV6_TYPE_ECHO_REPLY) {
         uint16_t id, seq;
@@ -460,7 +479,7 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
         return res;
     }
 
-    if (type == ICMPV6_TYPE_TIME_EXCEEDED) {
+    if (type == ICMPV6_TYPE_TIME_EXCEEDED || type == ICMPV6_TYPE_DEST_UNREACH) {
         /*
          * ICMPv6 Time Exceeded:
          * 4 bytes header + 4 bytes unused + 40 bytes inner IPv6 + 8 bytes inner ICMPv6
@@ -482,7 +501,8 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
         memcpy(&seq, inner_icmp + 6, 2);
         res.id  = ntohs(id);
         res.seq = ntohs(seq);
-        res.is_time_exceeded = 1;
+        res.is_time_exceeded = (type == ICMPV6_TYPE_TIME_EXCEEDED);
+        res.is_unreach       = (type == ICMPV6_TYPE_DEST_UNREACH);
         res.valid = 1;
         return res;
     }
@@ -494,10 +514,31 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
 /* Publishing                                                           */
 /* ------------------------------------------------------------------ */
 
+/* Additive hop annotation (wire-compatible: new keys only). */
+struct hop_extra {
+    const char *reply_kind;   /* "time_exceeded" | "echo_reply" | "unreachable" | NULL */
+    int         icmp_type;    /* -1 = omit */
+    int         icmp_code;
+};
+
+static void publish_hop_ex(ps_module_ctx_t *ctx, const struct trace_job *job,
+                           int hop_number, const char *addr, const char *hostname,
+                           const struct probe_slot *probes, int n_probes,
+                           int is_filtered, const struct hop_extra *ex);
+
 static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
                         int hop_number, const char *addr, const char *hostname,
                         const struct probe_slot *probes, int n_probes,
                         int is_filtered)
+{
+    publish_hop_ex(ctx, job, hop_number, addr, hostname, probes, n_probes,
+                   is_filtered, NULL);
+}
+
+static void publish_hop_ex(ps_module_ctx_t *ctx, const struct trace_job *job,
+                           int hop_number, const char *addr, const char *hostname,
+                           const struct probe_slot *probes, int n_probes,
+                           int is_filtered, const struct hop_extra *ex)
 {
     char buf[1024];
     struct ps_json j;
@@ -520,6 +561,13 @@ static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
     ps_json_array_end(&j);
 
     ps_json_key_bool(&j, "is_filtered", is_filtered);
+    if (ex) {
+        if (ex->reply_kind) ps_json_key_string(&j, "reply_kind", ex->reply_kind);
+        if (ex->icmp_type >= 0) {
+            ps_json_key_int(&j, "icmp_type", ex->icmp_type);
+            ps_json_key_int(&j, "icmp_code", ex->icmp_code);
+        }
+    }
     ps_json_object_end(&j);
 
     int jlen = ps_json_finish(&j);
@@ -533,7 +581,7 @@ static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
 }
 
 static void publish_complete(ps_module_ctx_t *ctx, const struct trace_job *job,
-                             int reached, int hop_count)
+                             int reached, int hop_count, const char *reason)
 {
     char buf[512];
     struct ps_json j;
@@ -545,6 +593,7 @@ static void publish_complete(ps_module_ctx_t *ctx, const struct trace_job *job,
     ps_json_key_string(&j, "dest_ip",               job->dest_addr_str);
     ps_json_key_bool  (&j, "reached_destination",  reached);
     ps_json_key_int   (&j, "hop_count",             hop_count);
+    if (reason) ps_json_key_string(&j, "reason",    reason);   /* additive */
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -557,37 +606,34 @@ static void publish_complete(ps_module_ctx_t *ctx, const struct trace_job *job,
 /* ------------------------------------------------------------------ */
 
 static void resolve_hostname(int af, const char *addr_str,
-                             char *hostname_out, size_t hostname_len)
+                         char *hostname_out, size_t hostname_len)
 {
-    struct sockaddr_storage ss;
-    socklen_t ss_len;
-    memset(&ss, 0, sizeof(ss));
-
-    if (af == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-        sin->sin_family = AF_INET;
-        inet_pton(AF_INET, addr_str, &sin->sin_addr);
-        ss_len = sizeof(struct sockaddr_in);
-    } else {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-        sin6->sin6_family = AF_INET6;
-        inet_pton(AF_INET6, addr_str, &sin6->sin6_addr);
-        ss_len = sizeof(struct sockaddr_in6);
-    }
-
-    int rc = getnameinfo((struct sockaddr *)&ss, ss_len,
-                         hostname_out, (socklen_t)hostname_len,
-                         NULL, 0, NI_NAMEREQD);
-    if (rc != 0) {
-        /* Fall back to numeric */
-        strncpy(hostname_out, addr_str, hostname_len - 1);
-        hostname_out[hostname_len - 1] = '\0';
-    }
+    /* Non-blocking: cached PTR name or the numeric address (review H4). */
+    ps_rdns_lookup(af, addr_str, hostname_out, hostname_len);
 }
 
 /* ------------------------------------------------------------------ */
 /* Job management                                                       */
 /* ------------------------------------------------------------------ */
+
+/* Return `cand` if no other active job uses it as its effective ICMP id
+ * (paris_id for Paris jobs, probe_id for classic), else the next free id.
+ * Never returns 0. `self` is the slot being set up (ignored in the scan). */
+static uint16_t icmp_unique_id(const struct icmp_tr_state *st,
+                               const struct trace_job *self, uint16_t cand)
+{
+    for (int attempt = 0; attempt < 0x10000; attempt++, cand++) {
+        if (cand == 0) continue;
+        int clash = 0;
+        for (int i = 0; i < ICMP_TR_MAX_JOBS && !clash; i++) {
+            const struct trace_job *o = &st->jobs[i];
+            if (o == self || !o->active) continue;
+            if ((o->paris ? o->paris_id : o->probe_id) == cand) clash = 1;
+        }
+        if (!clash) return cand;
+    }
+    return 1; /* unreachable: at most ICMP_TR_MAX_JOBS ids are in use */
+}
 
 static struct trace_job *find_free_job(struct icmp_tr_state *st)
 {
@@ -662,7 +708,14 @@ static void process_window(ps_module_ctx_t *ctx, struct icmp_tr_state *st, struc
 
         /* Adapt the single window slot to publish_hop's probe-array shape. */
         struct probe_slot ps1 = { .sent_usec = job->win_sent_usec, .replied = had_reply, .rtt_ms = job->win[i].rtt_ms };
-        publish_hop(ctx, job, ttl, hop_addr, hostname, &ps1, 1, /*is_filtered=*/!had_reply);
+        struct hop_extra ex = { NULL, -1, 0 };
+        if (had_reply) {
+            ex.reply_kind = job->win[i].unreach ? "unreachable"
+                          : job->win[i].is_dest ? "echo_reply" : "time_exceeded";
+            ex.icmp_type  = job->win[i].icmp_type;
+            ex.icmp_code  = job->win[i].icmp_code;
+        }
+        publish_hop_ex(ctx, job, ttl, hop_addr, hostname, &ps1, 1, /*is_filtered=*/!had_reply, &ex);
 
         /* Dead-gap: a responding hop resets the counter; once the path has replied, each silent hop bumps it. */
         if (had_reply) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
@@ -670,12 +723,19 @@ static void process_window(ps_module_ctx_t *ctx, struct icmp_tr_state *st, struc
 
         if (job->win[i].is_dest) { job->reached = 1; }
 
+        /* ICMP unreachable is a definitive end of the path. If the
+         * destination itself sent it, the destination was reached. */
+        const int unreach = had_reply && job->win[i].unreach;
+        if (unreach && strcmp(hop_addr, job->dest_addr_str) == 0) { job->reached = 1; }
+
         const int early_stop = (job->any_reply_seen && job->consec_dead_hops >= ICMP_TR_MAX_DEAD_GAP);
-        if (job->reached || ttl >= job->max_hops || early_stop) {
-            ps_info("icmp_traceroute: complete '%s' -> %s  reached=%d final_hop=%d dead_gap=%d%s",
-                    job->job_id, job->dest_addr_str, job->reached, ttl, job->consec_dead_hops,
-                    (early_stop && !job->reached) ? "  [EARLY-STOP]" : (ttl >= job->max_hops && !job->reached ? "  [MAX-HOPS]" : ""));
-            publish_complete(ctx, job, job->reached, ttl);
+        if (job->reached || unreach || ttl >= job->max_hops || early_stop) {
+            const char *reason = unreach ? "unreachable"
+                               : job->reached ? "reached"
+                               : early_stop ? "dead_gap" : "max_hops";
+            ps_info("icmp_traceroute: complete '%s' -> %s  reached=%d final_hop=%d dead_gap=%d [%s]",
+                    job->job_id, job->dest_addr_str, job->reached, ttl, job->consec_dead_hops, reason);
+            publish_complete(ctx, job, job->reached, ttl, reason);
             memset(job, 0, sizeof(*job));  /* free the slot */
             return;
         }
@@ -810,7 +870,8 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
      * many traceroute processes run concurrently, each only accepts its own
      * echo replies (raw ICMP sockets receive a copy of every reply on the
      * host). Derive from PID + a per-job counter + a random word so distinct
-     * processes AND distinct jobs within a process differ.
+     * processes AND distinct jobs within a process differ, then make sure no
+     * other active job in this process already uses it.
      */
     {
         static int seeded = 0;
@@ -821,19 +882,23 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
         }
         uint16_t rand16 = (uint16_t)(rand() & 0xFFFF);
         uint16_t pid16  = (uint16_t)(((unsigned)getpid() << 4) & 0xFFFF);
-        tj->probe_id = (uint16_t)(pid16 ^ (job_counter++ & 0xFFFF) ^ rand16);
-        if (tj->probe_id == 0) tj->probe_id = 1;  /* never zero */
+        uint16_t cand   = (uint16_t)(pid16 ^ (job_counter++ & 0xFFFF) ^ rand16);
+        tj->probe_id = icmp_unique_id(st, tj, cand);
     }
 
-    /* Paris mode: derive a per-destination flow ID from the destination
-     * address so all probes to the same target hash identically at ECMP
-     * routers. Use a simple hash of the address string. */
+    /* Paris mode: the ICMP id must be constant WITHIN a trace. Prefer a
+     * per-destination hash so successive re-traces of one target keep the
+     * same flow identity (stable ECMP path across re-traces, which the
+     * client's path-history diff relies on) -- but it must also be unique
+     * among ACTIVE jobs: two concurrent Paris jobs to the same destination
+     * used to share id, seq and destination, so every reply went to the
+     * lower slot and the other job saw an all-dark path (review H8). On a
+     * collision, icmp_unique_id() picks the next free id. */
     if (is_paris) {
         uint32_t h = 5381;
         for (const char *p = tj->dest_addr_str; *p; p++)
             h = ((h << 5) + h) + (uint8_t)*p;
-        tj->paris_id = (uint16_t)(h & 0xFFFF);
-        if (tj->paris_id == 0) tj->paris_id = 1; /* avoid zero */
+        tj->paris_id = icmp_unique_id(st, tj, (uint16_t)(h & 0xFFFF));
     }
 
     ps_info("icmp_traceroute: starting job '%s' -> '%s' (%s) max_hops=%d af=%s%s",
@@ -874,22 +939,22 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
                  pr.is_time_exceeded ? "time_exceeded" : "echo_reply",
                  pr.seq, pr.id, pr.src_addr);
     } else {
-        pr = parse_icmpv6_response(pkt, len);
-        /* For IPv6, extract source from IPv6 header if present */
-        if (pr.valid && strcmp(pr.src_addr, "unknown") == 0 && len >= 16) {
-            /*
-             * The priv worker delivers raw IPv6 packets which include
-             * the IPv6 header. Extract source from bytes 8..23.
-             * For ICMPv6 sockets on some platforms the IPv6 header is
-             * stripped; in that case we don't have the source here and
-             * will log "unknown".
-             */
-            if (len >= 40 && (pkt[0] >> 4) == 6) {
-                struct in6_addr src6;
-                memcpy(&src6, pkt + 8, 16);
-                inet_ntop(AF_INET6, &src6, pr.src_addr, sizeof(pr.src_addr));
-            }
+        /* The priv worker prefixes v6 raw responses with a synthetic IPv6
+         * header carrying the sender (raw v6 sockets deliver none): take the
+         * hop address from it and parse the ICMPv6 message after it. */
+        char v6src[64] = "";
+        const uint8_t *icmp6 = pkt;
+        uint32_t icmp6_len = len;
+        if (len >= 40 + 8 && (pkt[0] >> 4) == 6) {
+            struct in6_addr src6;
+            memcpy(&src6, pkt + 8, 16);
+            inet_ntop(AF_INET6, &src6, v6src, sizeof(v6src));
+            icmp6 = pkt + 40;
+            icmp6_len = len - 40;
         }
+        pr = parse_icmpv6_response(icmp6, icmp6_len);
+        if (pr.valid && v6src[0] != '\0')
+            snprintf(pr.src_addr, sizeof(pr.src_addr), "%s", v6src);
     }
 
     if (!pr.valid) return;
@@ -924,7 +989,7 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
          * results at receive time. So also require the reply to belong to THIS target: a time-exceeded
          * carries the original probe's inner dst; an echo reply comes FROM the target (outer src). Fall
          * back to id+hop only when the address is unavailable (never worse than before). */
-        if (pr.is_time_exceeded) {
+        if (pr.is_time_exceeded || pr.is_unreach) {
             if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
         } else {
             if (pr.src_addr[0] != '\0' && strcmp(pr.src_addr, "unknown") != 0 &&
@@ -936,16 +1001,23 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             const uint64_t now = ps_platform_now_usec();
             tj->win[widx].replied = 1;
             tj->win[widx].rtt_ms  = (double)(now - tj->win_sent_usec) / 1000.0;
-            tj->win[widx].is_dest = !pr.is_time_exceeded;   /* echo reply => destination reached */
+            tj->win[widx].is_dest = !pr.is_time_exceeded && !pr.is_unreach; /* echo reply => destination reached */
+            tj->win[widx].unreach = pr.is_unreach;
+            tj->win[widx].icmp_type = pr.icmp_type;
+            tj->win[widx].icmp_code = pr.icmp_code;
             strncpy(tj->win[widx].addr, pr.src_addr, sizeof(tj->win[widx].addr) - 1);
             tj->win[widx].addr[sizeof(tj->win[widx].addr) - 1] = '\0';
         }
 
         /* If every sent hop in the window has replied, process it now; otherwise tr_tick processes it when
          * the window's single timeout elapses (silent hops become '*'). */
+        /* A terminal reply (echo reply / unreachable) ends the trace, so
+         * slots after the first terminal one don't need to be waited for. */
         int all_in = 1;
         for (int w = 0; w < ICMP_TR_WINDOW; w++) {
-            if (tj->win[w].sent && !tj->win[w].replied) { all_in = 0; break; }
+            if (!tj->win[w].sent) break;
+            if (!tj->win[w].replied) { all_in = 0; break; }
+            if (tj->win[w].is_dest || tj->win[w].unreach) break;
         }
         if (all_in) { process_window(ctx, st, tj); }
         break;

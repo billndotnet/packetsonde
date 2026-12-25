@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <errno.h>
 
 #include <sys/socket.h>
@@ -29,6 +30,7 @@
 
 #include "packetsonde/module_api.h"
 #include "json.h"
+#include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
 
@@ -45,6 +47,7 @@
 
 /* ICMP type constants */
 #define ICMP_TYPE_TIME_EXCEEDED   11
+#define ICMP_TYPE_DEST_UNREACH    3
 
 /* TCP flag bits */
 #define TCP_FLAG_SYN  0x02
@@ -79,6 +82,7 @@ struct tcp_trace_job {
     int      probes_replied;         /* count of replies received for cur_hop */
 
     int      reached;                /* destination responded */
+    struct in_addr src4;             /* our source address toward dest (0 = unknown) */
 };
 
 struct tcp_tr_state {
@@ -167,6 +171,7 @@ static uint16_t tcp_checksum_v4(const struct in_addr *src,
 static uint32_t build_tcpv4_probe(uint8_t *buf, size_t bufsz,
                                    uint8_t ttl,
                                    const struct sockaddr_in *dst,
+                                   const struct in_addr *src,
                                    uint16_t src_port,
                                    uint16_t dst_port,
                                    uint32_t seq_num)
@@ -187,7 +192,11 @@ static uint32_t build_tcpv4_probe(uint8_t *buf, size_t bufsz,
     iph->ip_ttl = ttl;
     iph->ip_p   = IPPROTO_TCP;
     iph->ip_dst = dst->sin_addr;
-    /* ip_src left 0 — kernel fills it */
+    /* With IP_HDRINCL the kernel fills ip_src only when it is 0, and it never
+     * recomputes the TCP checksum. So put our real source address in the
+     * header and checksum over the same address (review H10). If src is
+     * unknown (0) we fall back to the old behaviour. */
+    if (src) iph->ip_src = *src;
     /* ip_sum left 0 — kernel fills it when IP_HDRINCL is set */
 
     /* ---- TCP header (20 bytes) ---- */
@@ -207,10 +216,10 @@ static uint32_t build_tcpv4_probe(uint8_t *buf, size_t bufsz,
     memcpy(tcp + 14, &win, 2);  /* window size */
     /* checksum and urgent pointer left 0 for now */
 
-    /* Compute TCP checksum */
-    struct in_addr src_zero;
-    src_zero.s_addr = 0;  /* kernel will fill src; use 0 for checksum (Linux recalculates) */
-    uint16_t cksum = tcp_checksum_v4(&src_zero, &dst->sin_addr, tcp, 20);
+    /* TCP checksum over the pseudo-header with the source we put in ip_src. */
+    struct in_addr src_used;
+    src_used.s_addr = src ? src->s_addr : 0;
+    uint16_t cksum = tcp_checksum_v4(&src_used, &dst->sin_addr, tcp, 20);
     memcpy(tcp + 16, &cksum, 2);
 
     return 40;
@@ -227,8 +236,12 @@ struct tcp_parse_result {
     int      valid;
     int      is_time_exceeded;   /* 1 = ICMP TTL expired, 0 = TCP reply */
     int      is_rst;             /* 1 = RST (also counts as reached) */
+    int      is_unreach;         /* 1 = ICMP destination unreachable quoting our SYN */
+    uint8_t  icmp_type, icmp_code;
     uint16_t job_src_port;       /* TCP src port identifying job index */
     uint32_t hop_seq;            /* TCP seq number identifying hop */
+    uint32_t ack;                /* TCP reply: acknowledgement number */
+    int      has_ack;            /* TCP reply: ACK flag set */
     char     src_addr[64];       /* responder's address */
 };
 
@@ -272,7 +285,14 @@ static struct tcp_parse_result parse_icmp_time_exceeded_v4(const uint8_t *pkt,
     uint8_t type = icmp[0];
     uint8_t code = icmp[1];
 
-    if (type != ICMP_TYPE_TIME_EXCEEDED || code != 0) return res;
+    /* Destination unreachable (admin-prohibited, host/net/port unreach)
+     * quotes the SYN like time-exceeded does and ends the path (H12). */
+    int is_te = (type == ICMP_TYPE_TIME_EXCEEDED && code == 0);
+    int is_un = (type == ICMP_TYPE_DEST_UNREACH);
+    if (!is_te && !is_un) return res;
+    res.is_unreach = is_un;
+    res.icmp_type  = type;
+    res.icmp_code  = code;
 
     /*
      * ICMP Time Exceeded body:
@@ -352,6 +372,10 @@ static struct tcp_parse_result parse_tcp_reply_v4(const uint8_t *pkt,
 
     if (!is_syn_ack && !is_rst) return res;  /* not a response we care about */
 
+    uint32_t ack;
+    memcpy(&ack, tcp + 8, 4);
+    res.ack      = ntohl(ack);
+    res.has_ack  = !!(flags & TCP_FLAG_ACK);
     res.is_rst   = is_rst;
     res.hop_seq  = 0;  /* Not encoded in seq for SYN-ACK; use job's cur_hop */
     res.valid    = 1;
@@ -367,7 +391,8 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
                              int hop_number, const char *addr,
                              const char *hostname,
                              const struct tcp_probe_slot *probes,
-                             int n_probes, int is_filtered)
+                             int n_probes, int is_filtered,
+                             const struct tcp_parse_result *pr)
 {
     char buf[1024];
     struct ps_json j;
@@ -390,6 +415,11 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
     ps_json_array_end(&j);
 
     ps_json_key_bool(&j, "is_filtered", is_filtered);
+    if (pr && pr->is_unreach) {      /* additive annotation */
+        ps_json_key_string(&j, "reply_kind", "unreachable");
+        ps_json_key_int(&j, "icmp_type", pr->icmp_type);
+        ps_json_key_int(&j, "icmp_code", pr->icmp_code);
+    }
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -399,7 +429,7 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
 
 static void tcp_publish_complete(ps_module_ctx_t *ctx,
                                   const struct tcp_trace_job *job,
-                                  int reached, int hop_count)
+                                  int reached, int hop_count, const char *reason)
 {
     char buf[512];
     struct ps_json j;
@@ -411,6 +441,7 @@ static void tcp_publish_complete(ps_module_ctx_t *ctx,
     ps_json_key_string(&j, "dest_ip",             job->dest_addr_str);
     ps_json_key_bool  (&j, "reached_destination", reached);
     ps_json_key_int   (&j, "hop_count",            hop_count);
+    if (reason) ps_json_key_string(&j, "reason",   reason);   /* additive */
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -423,31 +454,39 @@ static void tcp_publish_complete(ps_module_ctx_t *ctx,
 /* ------------------------------------------------------------------ */
 
 static void tcp_resolve_hostname(int af, const char *addr_str,
-                                  char *hostname_out, size_t hostname_len)
+                         char *hostname_out, size_t hostname_len)
 {
-    struct sockaddr_storage ss;
-    socklen_t ss_len;
-    memset(&ss, 0, sizeof(ss));
+    /* Non-blocking: cached PTR name or the numeric address (review H4). */
+    ps_rdns_lookup(af, addr_str, hostname_out, hostname_len);
+}
 
-    if (af == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-        sin->sin_family = AF_INET;
-        inet_pton(AF_INET, addr_str, &sin->sin_addr);
-        ss_len = sizeof(struct sockaddr_in);
-    } else {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-        sin6->sin6_family = AF_INET6;
-        inet_pton(AF_INET6, addr_str, &sin6->sin6_addr);
-        ss_len = sizeof(struct sockaddr_in6);
-    }
+/* ------------------------------------------------------------------ */
+/* Source address discovery                                             */
+/* ------------------------------------------------------------------ */
 
-    int rc = getnameinfo((struct sockaddr *)&ss, ss_len,
-                         hostname_out, (socklen_t)hostname_len,
-                         NULL, 0, NI_NAMEREQD);
-    if (rc != 0) {
-        strncpy(hostname_out, addr_str, hostname_len - 1);
-        hostname_out[hostname_len - 1] = '\0';
+/* Which local address would the kernel use to reach dst? A connected UDP
+ * socket does the route lookup without sending anything and needs no
+ * privileges. Returns 0 and fills *src, or -1 (src set to 0.0.0.0). */
+static int tcp_tr_learn_src4(const struct sockaddr_in *dst, uint16_t port,
+                             struct in_addr *src)
+{
+    src->s_addr = 0;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in d = *dst;
+    d.sin_family = AF_INET;
+    d.sin_port   = htons(port ? port : 9);
+    int rc = -1;
+    if (connect(fd, (struct sockaddr *)&d, sizeof(d)) == 0) {
+        struct sockaddr_in me;
+        socklen_t ml = sizeof(me);
+        if (getsockname(fd, (struct sockaddr *)&me, &ml) == 0 && me.sin_addr.s_addr != 0) {
+            *src = me.sin_addr;
+            rc = 0;
+        }
     }
+    close(fd);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -481,6 +520,7 @@ static void tcp_send_probes(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
             pkt_len = build_tcpv4_probe(buf, sizeof(buf),
                                          (uint8_t)job->cur_hop,
                                          (const struct sockaddr_in *)&job->dest_sa,
+                                         &job->src4,
                                          src_port,
                                          (uint16_t)job->tcp_port,
                                          (uint32_t)job->cur_hop);
@@ -508,7 +548,7 @@ static void tcp_send_probes(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
 
 static void tcp_advance_hop(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
                              struct tcp_trace_job *job, const char *hop_addr,
-                             int is_filtered)
+                             int is_filtered, const struct tcp_parse_result *pr)
 {
     char hostname[NI_MAXHOST];
     if (is_filtered || hop_addr == NULL || hop_addr[0] == '\0') {
@@ -521,10 +561,13 @@ static void tcp_advance_hop(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
                     hop_addr ? hop_addr : "",
                     hostname,
                     job->probes, TCP_TR_PROBES,
-                    is_filtered);
+                    is_filtered, pr);
 
-    if (job->reached || job->cur_hop >= job->max_hops) {
-        tcp_publish_complete(ctx, job, job->reached, job->cur_hop);
+    const int unreach = pr && pr->is_unreach;
+    if (job->reached || unreach || job->cur_hop >= job->max_hops) {
+        const char *reason = unreach && !job->reached ? "unreachable"
+                           : job->reached ? "reached" : "max_hops";
+        tcp_publish_complete(ctx, job, job->reached, job->cur_hop, reason);
         memset(job, 0, sizeof(*job));  /* free the slot */
         return;
     }
@@ -659,6 +702,12 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     strncpy(tj->destination, job->destination, sizeof(tj->destination) - 1);
     tj->max_hops = job->max_hops > 0 ? job->max_hops : TCP_TR_DEFAULT_HOPS;
     tj->tcp_port = job->tcp_port > 0 ? job->tcp_port : TCP_TR_DEFAULT_PORT;
+    if (tj->max_hops > 255) tj->max_hops = 255;
+    if (tcp_tr_learn_src4((const struct sockaddr_in *)&tj->dest_sa,
+                          (uint16_t)tj->tcp_port, &tj->src4) != 0)
+        ps_warn("tcp_traceroute: could not learn source address toward %s; "
+                "SYN checksum will be wrong and the destination may not answer",
+                tj->dest_addr_str);
     tj->cur_hop  = 1;
     tj->active   = 1;
 
@@ -708,8 +757,11 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             }
             if (!recorded) continue;
 
-            /* Advance to next hop — not reached yet */
-            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */);
+            /* Unreachable from the destination itself (e.g. port or
+             * admin-prohibited on the host) still means we reached it. */
+            if (pr.is_unreach && strcmp(pr.src_addr, tj->dest_addr_str) == 0)
+                tj->reached = 1;
+            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, &pr);
             break;
         }
 
@@ -727,6 +779,12 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             uint16_t expected_src_port = (uint16_t)(TCP_TR_BASE_SRC_PORT + tj->job_index);
             if (pr.job_src_port != expected_src_port) continue;
 
+            /* It must come from the destination and acknowledge the SYN we
+             * sent for the hop in flight (seq = cur_hop, so ack = cur_hop+1).
+             * Otherwise any RST/SYN-ACK to our port range marked us reached. */
+            if (strcmp(pr.src_addr, tj->dest_addr_str) != 0) continue;
+            if (!pr.has_ack || pr.ack != (uint32_t)tj->cur_hop + 1u) continue;
+
             uint64_t now = ps_platform_now_usec();
             int recorded = 0;
             for (int k = 0; k < TCP_TR_PROBES; k++) {
@@ -741,7 +799,7 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             if (!recorded) continue;
 
             tj->reached = 1;
-            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */);
+            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, NULL);
             break;
         }
     }
@@ -770,7 +828,7 @@ static void tcp_tr_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
         if (all_timed_out) {
             ps_debug("tcp_traceroute: hop %d timed out for job '%s'",
                      tj->cur_hop, tj->job_id);
-            tcp_advance_hop(ctx, st, tj, NULL, 1 /* filtered */);
+            tcp_advance_hop(ctx, st, tj, NULL, 1 /* filtered */, NULL);
         }
     }
 }

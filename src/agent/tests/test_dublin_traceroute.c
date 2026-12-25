@@ -1,0 +1,206 @@
+/*
+ * test_dublin_traceroute.c -- state-machine tests for the Dublin module,
+ * driven through a fake module context (no sockets, no privileges).
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include "../src/modules/dublin_traceroute.c"
+
+static int tests_run, tests_passed;
+#define CHECK(cond, msg) do { tests_run++; \
+    if (cond) { tests_passed++; printf("  PASS: %s\n", msg); } \
+    else printf("  FAIL: %s  (line %d)\n", msg, __LINE__); } while (0)
+
+#define MAX_SENT 512
+static struct { uint16_t sport, dport, ip_id; uint8_t ttl; } g_sent[MAX_SENT];
+static int g_sent_n, g_next_handle, g_pub_n;
+static struct { char ch[64]; char json[2048]; } g_pub[256];
+
+static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return g_next_handle++; }
+static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
+                         const uint8_t *pkt, uint32_t len)
+{
+    (void)c; (void)h; (void)d;
+    if (len >= 28 && g_sent_n < MAX_SENT) {
+        uint16_t id, sp, dp;
+        memcpy(&id, pkt + 4, 2); memcpy(&sp, pkt + 20, 2); memcpy(&dp, pkt + 22, 2);
+        g_sent[g_sent_n].ip_id = ntohs(id);
+        g_sent[g_sent_n].sport = ntohs(sp);
+        g_sent[g_sent_n].dport = ntohs(dp);
+        g_sent[g_sent_n].ttl   = ttl;
+        g_sent_n++;
+    }
+    return 0;
+}
+static int fake_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
+{
+    (void)c;
+    if (g_pub_n < 256) {
+        snprintf(g_pub[g_pub_n].ch, sizeof(g_pub[0].ch), "%s", ch);
+        size_t k = n < sizeof(g_pub[0].json) - 1 ? n : sizeof(g_pub[0].json) - 1;
+        memcpy(g_pub[g_pub_n].json, json, k); g_pub[g_pub_n].json[k] = '\0';
+        g_pub_n++;
+    }
+    return 1;
+}
+static void fake_ctx_init(ps_module_ctx_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->create_raw_socket = fake_create_raw;
+    c->send_raw = fake_send_raw;
+    c->publish  = fake_publish;
+    g_sent_n = g_next_handle = g_pub_n = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+}
+static int count_pub(const char *ch, const char *needle)
+{
+    int n = 0;
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].ch, ch) == 0 && (!needle || strstr(g_pub[i].json, needle))) n++;
+    return n;
+}
+static struct dublin_trace_job *djob(struct dublin_state *st, const char *id)
+{
+    for (int i = 0; i < DUBLIN_MAX_JOBS; i++)
+        if (st->jobs[i].active && strcmp(st->jobs[i].job_id, id) == 0) return &st->jobs[i];
+    return NULL;
+}
+static struct ps_job dreq(const char *id, const char *dst)
+{
+    struct ps_job j; memset(&j, 0, sizeof(j));
+    snprintf(j.job_id, sizeof(j.job_id), "%s", id);
+    snprintf(j.destination, sizeof(j.destination), "%s", dst);
+    snprintf(j.method, sizeof(j.method), "dublin");
+    j.max_hops = 30; j.af = 4;
+    return j;
+}
+/* ICMP reply quoting a probe (sport, ip_id) to target. */
+static uint32_t mk(uint8_t *pkt, const char *from, const char *target, uint8_t type, uint8_t code,
+                   uint16_t sport, uint16_t ip_id)
+{
+    memset(pkt, 0, 56);
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a;
+    inet_pton(AF_INET, from, &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = type; pkt[21] = code;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_UDP;
+    uint16_t idn = htons(ip_id); memcpy(pkt + 32, &idn, 2);
+    inet_pton(AF_INET, target, &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(sport), dp = htons(DUBLIN_BASE_DST_PORT);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2);
+    return 56;
+}
+
+/* H11: within a flow the 5-tuple is constant across TTLs; TTL rides in the IP ID. */
+static void test_flow_constant_across_ttls(void)
+{
+    printf("test_flow_constant_across_ttls:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("D", "192.0.2.80");
+    CHECK(dublin_on_job(&ctx, &r) == 0, "dublin: job starts");
+    struct dublin_trace_job *j = djob(st, "D");
+
+    /* Let every probe time out for 3 hops. */
+    for (int k = 0; k < 3 * j->flow_count; k++) {
+        j->probe_sent_usec = 1;
+        dublin_tick(&ctx, 10ULL * 1000000ULL);
+    }
+    int dport_const = 1, flow0_sport_const = 1, ttl_in_id = 1;
+    for (int k = 0; k < g_sent_n; k++) {
+        if (g_sent[k].dport != DUBLIN_BASE_DST_PORT) dport_const = 0;
+        if ((g_sent[k].ip_id & 0xFF) != g_sent[k].ttl) ttl_in_id = 0;
+        if (k % j->flow_count == 0 && g_sent[k].sport != g_sent[0].sport) flow0_sport_const = 0;
+    }
+    CHECK(g_sent_n >= 3 * DUBLIN_DEFAULT_FLOWS, "dublin: probes sent for 3 hops");
+    CHECK(dport_const, "dublin: destination port fixed across TTLs and flows");
+    CHECK(flow0_sport_const, "dublin: flow 0 source port fixed across TTLs");
+    CHECK(ttl_in_id, "dublin: TTL encoded in IP ID low byte");
+    dublin_shutdown(&ctx);
+}
+
+/* H7: two concurrent Dublin jobs have disjoint source ports and replies
+ * go to the right job. */
+static void test_concurrent_demux(void)
+{
+    printf("test_concurrent_demux:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job ra = dreq("A", "192.0.2.81"), rb = dreq("B", "192.0.2.81");
+    dublin_on_job(&ctx, &ra); dublin_on_job(&ctx, &rb);
+    struct dublin_trace_job *a = djob(st, "A"), *b = djob(st, "B");
+    int disjoint = 1;
+    for (int f = 0; f < a->flow_count; f++)
+        for (int g = 0; g < b->flow_count; g++)
+            if (a->flows[f].src_port == b->flows[g].src_port) disjoint = 0;
+    CHECK(disjoint, "dublin demux: source ports disjoint across jobs");
+
+    uint8_t pkt[64];
+    uint32_t n = mk(pkt, "10.0.0.1", "192.0.2.81", ICMP_TYPE_TIME_EXCEEDED, 0,
+                    b->flows[0].src_port, dublin_ip_id(b->job_index, 1));
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(b->cur_flow == 1 && a->cur_flow == 0, "dublin demux: B's reply advanced B only");
+    CHECK(count_pub("traceroute.hop", "\"job_id\":\"B\"") == 1, "dublin demux: hop published for B");
+
+    /* A reply with A's port but a stale TTL in the IP ID is ignored. */
+    n = mk(pkt, "10.0.0.1", "192.0.2.81", ICMP_TYPE_TIME_EXCEEDED, 0,
+           a->flows[0].src_port, dublin_ip_id(a->job_index, 7));
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(a->cur_flow == 0, "dublin demux: wrong-TTL reply ignored");
+    dublin_shutdown(&ctx);
+}
+
+/* Reached flows stop being probed; completion is also published on
+ * traceroute.complete; admin-prohibited ends a flow (H12). */
+static void test_completion_and_unreach(void)
+{
+    printf("test_completion_and_unreach:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("C", "192.0.2.82");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "C");
+    uint8_t pkt[64];
+
+    /* Hop 1: flow 0 gets port-unreachable from the destination; flows 1..5
+     * get admin-prohibited from a firewall. */
+    uint32_t n = mk(pkt, "192.0.2.82", "192.0.2.82", ICMP_TYPE_DEST_UNREACHABLE, 3,
+                    j->flows[0].src_port, dublin_ip_id(j->job_index, 1));
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    int sent_before = g_sent_n;
+    for (int f = 1; f < DUBLIN_DEFAULT_FLOWS; f++) {
+        n = mk(pkt, "10.5.5.5", "192.0.2.82", ICMP_TYPE_DEST_UNREACHABLE, 13,
+               j->flows[f].src_port, dublin_ip_id(j->job_index, 1));
+        dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    }
+    CHECK(djob(st, "C") == NULL, "dublin: job ends when every flow is finished");
+    CHECK(g_sent_n == sent_before + (DUBLIN_DEFAULT_FLOWS - 2),
+          "dublin: no probes sent at hop 2 for finished flows");
+    CHECK(count_pub("dublin.complete", NULL) == 1, "dublin: dublin.complete still published");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"C\"") == 1, "dublin: traceroute.complete published");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "dublin: reached (flow 0)");
+    CHECK(count_pub("traceroute.complete", "\"hop_count\":1") == 1, "dublin: hop_count");
+    dublin_shutdown(&ctx);
+}
+
+int main(void)
+{
+    printf("=== test_dublin_traceroute ===\n");
+    test_flow_constant_across_ttls();
+    test_concurrent_demux();
+    test_completion_and_unreach();
+    printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
+    if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
+    printf("All tests passed.\n");
+    return 0;
+}

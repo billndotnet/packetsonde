@@ -39,6 +39,9 @@ int  ps_frame_reader_feed(struct ps_frame_reader *r, uint8_t byte);
 
 struct ps_ipc_client {
     int fd;
+    int dead;    /* write failed during a broadcast/send: reaped (closed and
+                  * freed) at the start of the next poll, never mid-callback,
+                  * so the frame payload a handler is using stays valid. */
     struct ps_frame_reader reader;
     void *ssl;   /* SSL* when this client arrived over the mTLS TCP listener;
                   * NULL for plaintext (Unix socket or non-TLS TCP). Opaque
@@ -53,6 +56,20 @@ typedef void (*ps_ipc_on_frame_fn)(int client_fd, const char *channel,
  * header pulls in no OpenSSL / keystore types). NULL = plaintext TCP. */
 struct ps_ipc_tls;
 
+#define PS_IPC_MAX_ALLOWED_UIDS 4
+
+/* Access policy for the AF_UNIX listener. */
+struct ps_ipc_unix_opts {
+    /* 1 = legacy behaviour: socket file mode 0666 and NO peer-uid check, so
+     * any local account can drive the agent. Insecure; opt-in only via
+     * [agent] socket_access = "world" (PS_AGENT_SOCKET_ACCESS=world). */
+    int  world_access;
+    /* An additional uid allowed to connect (e.g. the desktop user running
+     * Netrunner when the agent is started with sudo). -1 = none. Root and the
+     * agent's own effective uid (at init time) are always allowed. */
+    long client_uid;
+};
+
 struct ps_ipc_server {
     int listen_fd;      /* AF_UNIX listener (-1 if not used) */
     int tcp_listen_fd;  /* AF_INET TCP listener (-1 if not used) */
@@ -62,11 +79,36 @@ struct ps_ipc_server {
     void *userdata;
     struct ps_ipc_tls *tls;  /* when set, TCP clients must complete an mTLS
                               * handshake and present an authorized pubkey */
+    /* Unix-socket peer authentication: when peer_check is set, a connecting
+     * client's uid (getpeereid / SO_PEERCRED) must be in allowed_uids or the
+     * connection is closed immediately. */
+    int      peer_check;
+    uint32_t allowed_uids[PS_IPC_MAX_ALLOWED_UIDS];
+    int      allowed_uid_count;
 };
 
-/** Initialize with a Unix domain socket (local IPC). */
+/** Initialize with a Unix domain socket (local IPC), owner-only access
+ *  (equivalent to ps_ipc_server_init_ex with world_access=0, client_uid=-1). */
 int  ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
                          ps_ipc_on_frame_fn on_frame, void *userdata);
+
+/** Initialize with an explicit access policy (opts may be NULL = defaults).
+ *  Owner mode (default): the socket node is created 0600 (umask during bind);
+ *  if opts->client_uid is set and the process is root it is chown()ed to that
+ *  uid; if the process is not root and cannot chown, the node is left 0666
+ *  and the peer-uid check is the enforcement. Every accepted client's uid is
+ *  verified against {0, euid-at-init, client_uid}. */
+int  ps_ipc_server_init_ex(struct ps_ipc_server *srv, const char *socket_path,
+                            ps_ipc_on_frame_fn on_frame, void *userdata,
+                            const struct ps_ipc_unix_opts *opts);
+
+/** Fetch the effective uid of the peer of a connected AF_UNIX socket.
+ *  Returns 0 on success, -1 if the platform/socket cannot report it. */
+int  ps_ipc_peer_uid(int fd, uint32_t *uid_out);
+
+/** Is uid permitted by srv's Unix peer policy? (1 = yes). Always 1 when
+ *  peer_check is off. */
+int  ps_ipc_server_uid_allowed(const struct ps_ipc_server *srv, uint32_t uid);
 
 /** Add a TCP listener on the given address and port (e.g., "0.0.0.0", 4701).
  *  Can be called after init to run both Unix + TCP simultaneously.

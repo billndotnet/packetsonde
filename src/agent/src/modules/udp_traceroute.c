@@ -26,6 +26,7 @@
 
 #include "packetsonde/module_api.h"
 #include "json.h"
+#include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
 
@@ -36,7 +37,10 @@
 #define UDP_TR_MAX_JOBS      64
 #define UDP_TR_PROBES        3
 #define UDP_TR_TIMEOUT_USEC  (3 * 1000000ULL)   /* 3 seconds */
-#define UDP_TR_SRC_PORT      0x5053              /* "PS" */
+#define UDP_TR_SRC_PORT      0x5053              /* "PS": base source port; job slot i uses
+                                                  * UDP_TR_SRC_PORT + i so replies identify
+                                                  * the job (review H7) */
+#define UDP_TR_MAX_HOPS      255                 /* TTL is 8 bits */
 #define UDP_TR_BASE_DST_PORT 33434
 #define UDP_TR_DEFAULT_HOPS  30
 
@@ -76,6 +80,7 @@ struct udp_trace_job {
     int      probes_replied;        /* count of replies received for cur_hop */
 
     int      reached;               /* destination responded (port unreachable) */
+    uint16_t src_port;              /* per-job source port: UDP_TR_SRC_PORT + slot */
 };
 
 struct udp_tr_state {
@@ -168,14 +173,14 @@ static uint32_t build_udpv4_probe(uint8_t *buf, size_t bufsz,
                                    const struct sockaddr_in *dst,
                                    int hop,
                                    uint16_t job_index,
-                                   uint16_t probe_index)
+                                   uint16_t probe_index,
+                                   uint16_t src_port)
 {
     if (bufsz < 32) return 0;
 
     const uint16_t udp_total = 12;     /* 8 header + 4 payload */
     const uint16_t ip_total  = 20 + udp_total;
     const uint16_t dst_port  = (uint16_t)(UDP_TR_BASE_DST_PORT + hop);
-    const uint16_t src_port  = UDP_TR_SRC_PORT;
 
     /* IP header (20 bytes) */
     struct ip *iph = (struct ip *)buf;
@@ -236,13 +241,13 @@ static uint32_t build_udpv4_probe(uint8_t *buf, size_t bufsz,
 static uint32_t build_udpv6_probe(uint8_t *buf, size_t bufsz,
                                    int hop,
                                    uint16_t job_index,
-                                   uint16_t probe_index)
+                                   uint16_t probe_index,
+                                   uint16_t src_port)
 {
     if (bufsz < 12) return 0;
 
     const uint16_t udp_total = 12;
     const uint16_t dst_port  = (uint16_t)(UDP_TR_BASE_DST_PORT + hop);
-    const uint16_t src_port  = UDP_TR_SRC_PORT;
 
     uint16_t sp = htons(src_port);
     uint16_t dp = htons(dst_port);
@@ -251,7 +256,9 @@ static uint32_t build_udpv6_probe(uint8_t *buf, size_t bufsz,
     memcpy(buf + 2, &dp, 2);
     memcpy(buf + 4, &ul, 2);
     buf[6] = 0;   /* checksum hi */
-    buf[7] = 0;   /* checksum lo — set to 0 (disabled for IPv6 UDP, RFC 2460 allows it for UDP) */
+    buf[7] = 0;   /* checksum lo: zero here; RFC 8200 forbids a zero UDP checksum over IPv6, so
+                   * the priv worker sets IPV6_CHECKSUM (offset 6) on v6 UDP raw sockets and the
+                   * kernel fills it in. */
 
     /* 4-byte payload */
     uint16_t ji = htons(job_index);
@@ -269,6 +276,11 @@ static uint32_t build_udpv6_probe(uint8_t *buf, size_t bufsz,
 struct udp_parse_result {
     int      valid;
     int      is_time_exceeded;    /* 1 = TTL expired, 0 = port unreachable (dest reached) */
+    int      is_unreach_other;    /* 1 = dest-unreachable other than port-unreachable
+                                   *     (net/host/admin-prohibited): path ends here */
+    uint8_t  icmp_type;
+    uint8_t  icmp_code;
+    char     inner_dst[64];       /* original probe destination from the quoted header */
     uint16_t src_port;            /* from embedded inner UDP header */
     uint16_t dst_port;            /* from embedded inner UDP header */
     char     src_addr[64];        /* source address of the ICMP response */
@@ -309,8 +321,9 @@ static struct udp_parse_result parse_udpv4_icmp_response(const uint8_t *pkt,
     int is_time_exceeded   = (type == ICMP_TYPE_TIME_EXCEEDED && code == 0);
     int is_port_unreachable = (type == ICMP_TYPE_DEST_UNREACHABLE &&
                                code == ICMP_CODE_PORT_UNREACHABLE);
+    int is_unreach_other    = (type == ICMP_TYPE_DEST_UNREACHABLE && !is_port_unreachable);
 
-    if (!is_time_exceeded && !is_port_unreachable) return res;
+    if (!is_time_exceeded && !is_port_unreachable && !is_unreach_other) return res;
 
     /*
      * Embedded original packet starts at icmp+8.
@@ -325,6 +338,10 @@ static struct udp_parse_result parse_udpv4_icmp_response(const uint8_t *pkt,
     /* Inner protocol must be UDP */
     if (inner_ip[9] != IPPROTO_UDP) return res;
 
+    struct in_addr inner_dst;
+    memcpy(&inner_dst, inner_ip + 16, 4);
+    inet_ntop(AF_INET, &inner_dst, res.inner_dst, sizeof(res.inner_dst));
+
     const uint8_t *inner_udp = inner_ip + inner_hl;
 
     uint16_t sp, dp;
@@ -334,6 +351,9 @@ static struct udp_parse_result parse_udpv4_icmp_response(const uint8_t *pkt,
     res.dst_port = ntohs(dp);
 
     res.is_time_exceeded = is_time_exceeded ? 1 : 0;
+    res.is_unreach_other = is_unreach_other;
+    res.icmp_type = type;
+    res.icmp_code = code;
     res.valid = 1;
     return res;
 }
@@ -376,8 +396,9 @@ static struct udp_parse_result parse_udpv6_icmp_response(const uint8_t *pkt,
     int is_time_exceeded    = (type == ICMPV6_TYPE_TIME_EXCEEDED && code == 0);
     int is_port_unreachable = (type == ICMPV6_TYPE_DEST_UNREACHABLE &&
                                code == ICMPV6_CODE_PORT_UNREACHABLE);
+    int is_unreach_other    = (type == ICMPV6_TYPE_DEST_UNREACHABLE && !is_port_unreachable);
 
-    if (!is_time_exceeded && !is_port_unreachable) return res;
+    if (!is_time_exceeded && !is_port_unreachable && !is_unreach_other) return res;
 
     /*
      * Embedded original packet: 4-byte ICMPv6 header + 4 unused +
@@ -390,6 +411,10 @@ static struct udp_parse_result parse_udpv6_icmp_response(const uint8_t *pkt,
     /* Inner next-header must be UDP (17) — at IPv6 header offset 6 */
     if (inner_ip6[6] != IPPROTO_UDP) return res;
 
+    struct in6_addr inner_dst6;
+    memcpy(&inner_dst6, inner_ip6 + 24, 16);
+    inet_ntop(AF_INET6, &inner_dst6, res.inner_dst, sizeof(res.inner_dst));
+
     const uint8_t *inner_udp = inner_ip6 + 40;
 
     uint16_t sp, dp;
@@ -399,6 +424,9 @@ static struct udp_parse_result parse_udpv6_icmp_response(const uint8_t *pkt,
     res.dst_port = ntohs(dp);
 
     res.is_time_exceeded = is_time_exceeded ? 1 : 0;
+    res.is_unreach_other = is_unreach_other;
+    res.icmp_type = type;
+    res.icmp_code = code;
     res.valid = 1;
     return res;
 }
@@ -412,7 +440,8 @@ static void udp_publish_hop(ps_module_ctx_t *ctx,
                              int hop_number, const char *addr,
                              const char *hostname,
                              const struct udp_probe_slot *probes,
-                             int n_probes, int is_filtered)
+                             int n_probes, int is_filtered,
+                             const char *reply_kind, int icmp_type, int icmp_code)
 {
     char buf[1024];
     struct ps_json j;
@@ -435,6 +464,12 @@ static void udp_publish_hop(ps_module_ctx_t *ctx,
     ps_json_array_end(&j);
 
     ps_json_key_bool(&j, "is_filtered", is_filtered);
+    /* Additive annotations (only on answered hops). */
+    if (reply_kind) ps_json_key_string(&j, "reply_kind", reply_kind);
+    if (icmp_type >= 0) {
+        ps_json_key_int(&j, "icmp_type", icmp_type);
+        ps_json_key_int(&j, "icmp_code", icmp_code);
+    }
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -444,7 +479,7 @@ static void udp_publish_hop(ps_module_ctx_t *ctx,
 
 static void udp_publish_complete(ps_module_ctx_t *ctx,
                                   const struct udp_trace_job *job,
-                                  int reached, int hop_count)
+                                  int reached, int hop_count, const char *reason)
 {
     char buf[512];
     struct ps_json j;
@@ -456,6 +491,7 @@ static void udp_publish_complete(ps_module_ctx_t *ctx,
     ps_json_key_string(&j, "dest_ip",             job->dest_addr_str);
     ps_json_key_bool  (&j, "reached_destination", reached);
     ps_json_key_int   (&j, "hop_count",            hop_count);
+    if (reason) ps_json_key_string(&j, "reason",   reason);   /* additive */
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -468,31 +504,10 @@ static void udp_publish_complete(ps_module_ctx_t *ctx,
 /* ------------------------------------------------------------------ */
 
 static void udp_resolve_hostname(int af, const char *addr_str,
-                                  char *hostname_out, size_t hostname_len)
+                         char *hostname_out, size_t hostname_len)
 {
-    struct sockaddr_storage ss;
-    socklen_t ss_len;
-    memset(&ss, 0, sizeof(ss));
-
-    if (af == AF_INET) {
-        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
-        sin->sin_family = AF_INET;
-        inet_pton(AF_INET, addr_str, &sin->sin_addr);
-        ss_len = sizeof(struct sockaddr_in);
-    } else {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
-        sin6->sin6_family = AF_INET6;
-        inet_pton(AF_INET6, addr_str, &sin6->sin6_addr);
-        ss_len = sizeof(struct sockaddr_in6);
-    }
-
-    int rc = getnameinfo((struct sockaddr *)&ss, ss_len,
-                         hostname_out, (socklen_t)hostname_len,
-                         NULL, 0, NI_NAMEREQD);
-    if (rc != 0) {
-        strncpy(hostname_out, addr_str, hostname_len - 1);
-        hostname_out[hostname_len - 1] = '\0';
-    }
+    /* Non-blocking: cached PTR name or the numeric address (review H4). */
+    ps_rdns_lookup(af, addr_str, hostname_out, hostname_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -526,7 +541,7 @@ static void udp_send_probes(ps_module_ctx_t *ctx, struct udp_tr_state *st,
                                         (const struct sockaddr_in *)&job->dest_sa,
                                         job->cur_hop,
                                         (uint16_t)job->job_index,
-                                        (uint16_t)i);
+                                        (uint16_t)i, job->src_port);
             if (pkt_len == 0) {
                 ps_warn("udp_traceroute: failed to build UDPv4 probe");
                 continue;
@@ -538,7 +553,7 @@ static void udp_send_probes(ps_module_ctx_t *ctx, struct udp_tr_state *st,
             pkt_len = build_udpv6_probe(buf, sizeof(buf),
                                         job->cur_hop,
                                         (uint16_t)job->job_index,
-                                        (uint16_t)i);
+                                        (uint16_t)i, job->src_port);
             if (pkt_len == 0) {
                 ps_warn("udp_traceroute: failed to build UDPv6 probe");
                 continue;
@@ -556,7 +571,8 @@ static void udp_send_probes(ps_module_ctx_t *ctx, struct udp_tr_state *st,
 
 static void udp_advance_hop(ps_module_ctx_t *ctx, struct udp_tr_state *st,
                              struct udp_trace_job *job,
-                             const char *hop_addr, int is_filtered)
+                             const char *hop_addr, int is_filtered,
+                             const struct udp_parse_result *pr)
 {
     char hostname[NI_MAXHOST];
     if (is_filtered || hop_addr == NULL || hop_addr[0] == '\0') {
@@ -565,14 +581,24 @@ static void udp_advance_hop(ps_module_ctx_t *ctx, struct udp_tr_state *st,
         udp_resolve_hostname(job->af, hop_addr, hostname, sizeof(hostname));
     }
 
+    const char *kind = NULL;
+    int unreach = 0;
+    if (pr) {
+        unreach = pr->is_unreach_other;
+        kind = pr->is_time_exceeded ? "time_exceeded"
+             : unreach ? "unreachable" : "port_unreachable";
+    }
     udp_publish_hop(ctx, job, job->cur_hop,
                     hop_addr ? hop_addr : "",
                     hostname,
                     job->probes, UDP_TR_PROBES,
-                    is_filtered);
+                    is_filtered, kind,
+                    pr ? pr->icmp_type : -1, pr ? pr->icmp_code : 0);
 
-    if (job->reached || job->cur_hop >= job->max_hops) {
-        udp_publish_complete(ctx, job, job->reached, job->cur_hop);
+    if (job->reached || unreach || job->cur_hop >= job->max_hops) {
+        const char *reason = unreach ? "unreachable"
+                           : job->reached ? "reached" : "max_hops";
+        udp_publish_complete(ctx, job, job->reached, job->cur_hop, reason);
         memset(job, 0, sizeof(*job));
         return;
     }
@@ -707,10 +733,14 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     /* Compute job_index — slot index in jobs array */
     int slot = (int)(tj - st->jobs);
     tj->job_index = slot;
+    /* Unique per active job: the quoted UDP header in every ICMP reply
+     * carries it, so concurrent jobs no longer steal each other's hops. */
+    tj->src_port  = (uint16_t)(UDP_TR_SRC_PORT + slot);
 
     strncpy(tj->job_id,      job->job_id,      sizeof(tj->job_id) - 1);
     strncpy(tj->destination, job->destination, sizeof(tj->destination) - 1);
     tj->max_hops = job->max_hops > 0 ? job->max_hops : UDP_TR_DEFAULT_HOPS;
+    if (tj->max_hops > UDP_TR_MAX_HOPS) tj->max_hops = UDP_TR_MAX_HOPS;
     tj->cur_hop  = 1;
     tj->active   = 1;
 
@@ -753,19 +783,22 @@ static void udp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (!pr.valid) return;
 
-    /* Check our probe signature: source port must be 0x5053 */
-    if (pr.src_port != UDP_TR_SRC_PORT) return;
+    /* Our probe signature: source port in our per-job range */
+    if (pr.src_port < UDP_TR_SRC_PORT ||
+        pr.src_port >= UDP_TR_SRC_PORT + UDP_TR_MAX_JOBS) return;
 
-    /* Decode hop number from destination port */
-    if (pr.dst_port < UDP_TR_BASE_DST_PORT) return;
+    /* Decode hop number from destination port (bounded per job below) */
+    if (pr.dst_port <= UDP_TR_BASE_DST_PORT) return;
     uint16_t hop_num = pr.dst_port - UDP_TR_BASE_DST_PORT;
-    if (hop_num == 0 || hop_num > UDP_TR_DEFAULT_HOPS) return;
 
-    /* Find matching active job */
+    /* Find the job: identity is (source port, quoted destination); the hop
+     * must be the one currently in flight. */
     for (int i = 0; i < UDP_TR_MAX_JOBS; i++) {
         struct udp_trace_job *tj = &st->jobs[i];
         if (!tj->active) continue;
         if (tj->af != resp_af) continue;
+        if (pr.src_port != tj->src_port) continue;
+        if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
         if (hop_num != (uint16_t)tj->cur_hop) continue;
 
         uint64_t now = ps_platform_now_usec();
@@ -783,12 +816,16 @@ static void udp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         }
         if (!recorded) continue;
 
-        /* Port Unreachable means we've reached the destination */
-        if (!pr.is_time_exceeded) {
+        /* Port Unreachable means we've reached the destination. Any other
+         * unreachable ends the path; it counts as reached only if the
+         * destination itself sent it. */
+        if (!pr.is_time_exceeded && !pr.is_unreach_other) {
+            tj->reached = 1;
+        } else if (pr.is_unreach_other && strcmp(pr.src_addr, tj->dest_addr_str) == 0) {
             tj->reached = 1;
         }
 
-        udp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */);
+        udp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, &pr);
         break;
     }
 }
@@ -815,7 +852,7 @@ static void udp_tr_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
         if (all_timed_out) {
             ps_debug("udp_traceroute: hop %d timed out for job '%s'",
                      tj->cur_hop, tj->job_id);
-            udp_advance_hop(ctx, st, tj, NULL, 1 /* filtered */);
+            udp_advance_hop(ctx, st, tj, NULL, 1 /* filtered */, NULL);
         }
     }
 }
