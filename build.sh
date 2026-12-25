@@ -10,6 +10,7 @@
 # Honors PS_BUILD_DIR for out-of-tree builds; PS_CMAKE_ARGS for extras.
 
 set -e
+set -o pipefail   # a failed cmake must fail the script, not hide behind tail's exit status
 trap 'echo ""; echo "=== BUILD FAILED ==="' ERR
 
 # Resolve the repo root from the script's own location so the build
@@ -46,11 +47,20 @@ build_native() {
     cd "$BUILD_DIR"
     # shellcheck disable=SC2086
     cmake "$PROJECT_DIR" ${PS_CMAKE_ARGS:-} 2>&1 | tail -8
+    local targets=()
     case "$goal" in
-        agent) cmake --build . -j "$(ncpu)" --target packetsonde-agent --target packetsonde-priv 2>&1 | tail -20 ;;
-        cli)   cmake --build . -j "$(ncpu)" --target packetsonde                                  2>&1 | tail -20 ;;
-        all)   cmake --build . -j "$(ncpu)"                                                       2>&1 | tail -20 ;;
+        agent) targets=(--target packetsonde-agent --target packetsonde-priv) ;;
+        cli)   targets=(--target packetsonde) ;;
     esac
+    # The full log stays on disk; on failure show the compiler and linker
+    # errors, which a plain tail would scroll away.
+    local log="$BUILD_DIR/build.log"
+    if ! cmake --build . -j "$(ncpu)" "${targets[@]}" >"$log" 2>&1; then
+        grep -E "error:|Error [0-9]+|undefined reference|ld: |fatal" "$log" | head -40 || tail -40 "$log"
+        echo "    Full log: $log"
+        return 1
+    fi
+    tail -20 "$log"
 }
 
 case "$TARGET" in

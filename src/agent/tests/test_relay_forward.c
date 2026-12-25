@@ -855,14 +855,31 @@ static void test_cli_reports_relay_answers(void) {
 
 /* Two sessions read and forward large frames at the same time; each one's
  * envelopes reach central in its own POSTs only, all of them, in order. */
+/* A two-thread start gate: pthread barriers are optional in POSIX and
+ * missing on macOS, so build one from a mutex and a condition variable. */
+struct start_gate { pthread_mutex_t mu; pthread_cond_t cv; int waiting, count; };
+static void gate_init(struct start_gate *g, int count) {
+    pthread_mutex_init(&g->mu, NULL); pthread_cond_init(&g->cv, NULL);
+    g->waiting = 0; g->count = count;
+}
+static void gate_wait(struct start_gate *g) {
+    pthread_mutex_lock(&g->mu);
+    if (++g->waiting >= g->count) pthread_cond_broadcast(&g->cv);
+    else while (g->waiting < g->count) pthread_cond_wait(&g->cv, &g->mu);
+    pthread_mutex_unlock(&g->mu);
+}
+static void gate_destroy(struct start_gate *g) {
+    pthread_cond_destroy(&g->cv); pthread_mutex_destroy(&g->mu);
+}
+
 struct client_job {
-    const char *frame; size_t flen; pthread_barrier_t *go;
+    const char *frame; size_t flen; struct start_gate *go;
     struct relay_job relay; int cfd; int rc; struct ps_report_result r; char why[256];
 };
 static void *client_run(void *arg) {
     struct client_job *c = arg;
     struct ps_ap_io io = { fd_read, fd_write, &c->cfd };
-    pthread_barrier_wait(c->go);
+    gate_wait(c->go);
     c->rc = ps_ingest_exchange(&io, c->frame, c->flen, &c->r, c->why, sizeof c->why);
     return NULL;
 }
@@ -872,8 +889,8 @@ static void test_concurrent_large_sessions(void) {
     const char *tags[2] = { "@A@", "@B@" };
     struct client_job c[2];
     char *arrs[2]; int ns[2];
-    pthread_barrier_t go;
-    pthread_barrier_init(&go, NULL, 2);
+    struct start_gate go;
+    gate_init(&go, 2);
     struct sink s; sink_start(&s);
     pthread_t ct[2];
     for (int i = 0; i < 2; i++) {
@@ -914,7 +931,7 @@ static void test_concurrent_large_sessions(void) {
         free((char *)c[i].frame); free(arrs[i]);
     }
     sink_free(&s);
-    pthread_barrier_destroy(&go);
+    gate_destroy(&go);
 }
 
 int main(void) {
