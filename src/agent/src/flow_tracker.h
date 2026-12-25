@@ -103,4 +103,14 @@ int ps_flow_table_count(const struct ps_flow_table *ft);
 int ps_flow_table_snapshot(struct ps_flow_table *ft, uint64_t last_export_usec,
                            struct ps_flow *out, int max_out);
 
+/*
+ * Paged snapshot: like ps_flow_table_snapshot, but starts after the flow
+ * key `after` (NULL = from the first flow), in table order. Call again with
+ * the last returned key until fewer than max_out flows come back, so every
+ * updated flow is exported however many are active.
+ */
+int ps_flow_table_snapshot_after(struct ps_flow_table *ft, uint64_t last_export_usec,
+                                 const struct ps_flow_key *after,
+                                 struct ps_flow *out, int max_out);
+
 #endif /* PS_FLOW_TRACKER_H */

@@ -503,6 +503,32 @@ ps_flow_table_count(const struct ps_flow_table *ft)
 }
 
 int
+ps_flow_table_snapshot_after(struct ps_flow_table *ft, uint64_t last_export_usec,
+                             const struct ps_flow_key *after,
+                             struct ps_flow *out, int max_out)
+{
+    if (!ft || !out || max_out <= 0) return 0;
+
+    int count = 0;
+    struct flow_node *node;
+    if (after) {
+        struct flow_node probe;
+        memset(&probe, 0, sizeof(probe));
+        probe.flow.key = *after;
+        node = RB_NFIND(flow_tree, &ft->tree, &probe);   /* first key >= after */
+        if (node && flow_compare(node, &probe) == 0)
+            node = RB_NEXT(flow_tree, &ft->tree, node);  /* strictly after */
+    } else {
+        node = RB_MIN(flow_tree, &ft->tree);
+    }
+    for (; node && count < max_out; node = RB_NEXT(flow_tree, &ft->tree, node)) {
+        if (node->flow.flow_last > last_export_usec)
+            out[count++] = node->flow;
+    }
+    return count;
+}
+
+int
 ps_flow_table_snapshot(struct ps_flow_table *ft, uint64_t last_export_usec,
                        struct ps_flow *out, int max_out)
 {
