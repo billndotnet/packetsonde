@@ -45,6 +45,9 @@
 #define FT_MOD_NETFLOW_VERSION_DEFAULT 9
 #define FT_MOD_SNAPLEN            160
 #define FT_MOD_EXPIRE_INTERVAL_US (10ULL * 1000000ULL)
+/* Active flows are re-exported more often than idle flows expire, so a
+ * collector sees a live rate within a couple of seconds. */
+#define FT_MOD_SNAPSHOT_INTERVAL_US (2ULL * 1000000ULL)
 
 /* Operator config (env):
  *   PS_NETFLOW_COLLECTOR    "host:port"  (default 127.0.0.1:2055)
@@ -333,38 +336,50 @@ static void ft_mod_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
     struct flow_mod_state *st = (struct flow_mod_state *)ctx->userdata;
     if (!st || !st->table || !st->exporter) return;
 
-    if (st->last_expire_time != 0 &&
-        (now_usec - st->last_expire_time) < FT_MOD_EXPIRE_INTERVAL_US)
-        return;
-
-    st->last_expire_time = now_usec;
-
-    /* 1. Export idle-expired flows (removed from table) */
-    struct ps_flow expired[FT_MOD_EXPIRE_BATCH];
-    int n = ps_flow_table_expire(st->table, now_usec,
-                                  expired, FT_MOD_EXPIRE_BATCH);
-    if (n > 0) {
-        int sent = ps_nf_exporter_send(st->exporter, expired, n);
-        if (sent < 0) {
-            ps_warn("flow_tracker: NetFlow export failed for %d expired flows", n);
-        } else {
-            ps_info("flow_tracker: exported %d expired flows (%d UDP packets)", n, sent);
-        }
+    /* 1. Every 10 s: export idle-expired flows (removed from the table),
+     *    draining in batches so none wait for a later tick. */
+    if (st->last_expire_time == 0 ||
+        (now_usec - st->last_expire_time) >= FT_MOD_EXPIRE_INTERVAL_US) {
+        st->last_expire_time = now_usec;
+        struct ps_flow expired[FT_MOD_EXPIRE_BATCH];
+        int n, total = 0;
+        do {
+            n = ps_flow_table_expire(st->table, now_usec, expired, FT_MOD_EXPIRE_BATCH);
+            if (n > 0) {
+                int sent = ps_nf_exporter_send(st->exporter, expired, n);
+                if (sent < 0)
+                    ps_warn("flow_tracker: NetFlow export failed for %d expired flows", n);
+                total += n;
+            }
+        } while (n == FT_MOD_EXPIRE_BATCH);
+        if (total > 0) ps_info("flow_tracker: exported %d expired flows", total);
     }
 
-    /* 2. Snapshot active flows (non-destructive — keeps them in table).
-     * This ensures the UI sees live traffic without waiting for idle expiry. */
-    struct ps_flow active[FT_MOD_EXPIRE_BATCH];
-    int na = ps_flow_table_snapshot(st->table, st->last_snapshot_time,
-                                     active, FT_MOD_EXPIRE_BATCH);
-    st->last_snapshot_time = now_usec;
-    if (na > 0) {
-        int sent = ps_nf_exporter_send(st->exporter, active, na);
-        if (sent < 0) {
-            ps_warn("flow_tracker: NetFlow export failed for %d active flows", na);
-        } else {
-            ps_info("flow_tracker: exported %d active flows (%d UDP packets)", na, sent);
-        }
+    /* 2. Every 2 s: snapshot active flows updated since the last snapshot
+     *    (non-destructive), paging through the table so every one is sent
+     *    however many are active. */
+    if (st->last_snapshot_time != 0 &&
+        (now_usec - st->last_snapshot_time) < FT_MOD_SNAPSHOT_INTERVAL_US)
+        return;
+    {
+        struct ps_flow active[FT_MOD_EXPIRE_BATCH];
+        struct ps_flow_key after;
+        const struct ps_flow_key *cursor = NULL;
+        const uint64_t since = st->last_snapshot_time;
+        int na, total = 0;
+        st->last_snapshot_time = now_usec;
+        do {
+            na = ps_flow_table_snapshot_after(st->table, since, cursor, active, FT_MOD_EXPIRE_BATCH);
+            if (na > 0) {
+                int sent = ps_nf_exporter_send(st->exporter, active, na);
+                if (sent < 0)
+                    ps_warn("flow_tracker: NetFlow export failed for %d active flows", na);
+                total += na;
+                after = active[na - 1].key;
+                cursor = &after;
+            }
+        } while (na == FT_MOD_EXPIRE_BATCH);
+        if (total > 0) ps_debug("flow_tracker: exported %d active flows", total);
     }
 }
 

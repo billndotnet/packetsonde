@@ -441,6 +441,48 @@ static void test_vlan_tagged(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* Test 7: active snapshot pages through more flows than one batch      */
+/* ------------------------------------------------------------------ */
+
+static void test_snapshot_pages(void)
+{
+    printf("test_snapshot_pages:\n");
+
+    const int total = 300, page = 256;
+    struct ps_flow_table *ft = ps_flow_table_create(1024, PS_TRACK_IP_PROTO_PORT);
+    CHECK(ft != NULL, "flow table created");
+
+    uint8_t buf[256];
+    uint64_t ts = 5000000ULL;
+    for (int i = 0; i < total; i++) {
+        int len = build_eth_ipv4_udp(buf, sizeof(buf), 0x0A000001, 0x0A010000 + (uint32_t)i,
+                                      5000, (uint16_t)(7000 + i), 10);
+        ps_flow_table_process_packet(ft, buf, (uint32_t)len, ts);
+    }
+
+    static struct ps_flow out[256];
+    int seen = 0, pages = 0, n;
+    struct ps_flow_key after;
+    const struct ps_flow_key *cursor = NULL;
+    int ordered = 1;
+    do {
+        n = ps_flow_table_snapshot_after(ft, ts - 1, cursor, out, page);
+        for (int i = 0; i < n; i++)
+            if (cursor && memcmp(&out[i].key, cursor, sizeof(after)) <= 0) ordered = 0;
+        seen += n; ++pages;
+        if (n > 0) { after = out[n - 1].key; cursor = &after; }
+    } while (n == page && pages < 10);
+
+    CHECK(seen == total, "every active flow is exported across pages");
+    CHECK(pages == 2, "300 flows take two pages of 256");
+    CHECK(ordered, "each page starts after the previous page's last flow");
+    CHECK(ps_flow_table_snapshot_after(ft, ts, NULL, out, page) == 0,
+          "flows not updated since the last export are skipped");
+
+    ps_flow_table_destroy(ft);
+}
+
 int main(void)
 {
     printf("=== flow_tracker tests ===\n\n");
@@ -456,6 +498,8 @@ int main(void)
     test_max_flows();
     printf("\n");
     test_vlan_tagged();
+    printf("\n");
+    test_snapshot_pages();
 
     printf("\n=== Results: %d/%d passed ===\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;
