@@ -77,12 +77,17 @@ static int ctx_open_pcap(ps_module_ctx_t *ctx,
                           const char *bpf_filter,
                           uint32_t snaplen)
 {
-    (void)ctx;
     if (!iface || iface[0] == '\0') {
         ps_error("ctx_open_pcap: NULL or empty interface name");
         return -1;
     }
-    return ps_priv_client_open_pcap(&g_priv, iface, bpf_filter, snaplen);
+    int h = ps_priv_client_open_pcap(&g_priv, iface, bpf_filter, snaplen);
+    /* A handle opened by an active (non-passive) module is its private capture:
+     * deliver its packets to that module alone, so passive modules never parse
+     * frames from a loopback/utun interface or get duplicates. */
+    if (h >= 0 && ctx && ctx->module && !(ctx->module->flags & PS_MOD_PASSIVE))
+        ps_module_registry_set_exclusive(&g_registry, h, ctx->module);
+    return h;
 }
 
 static int ctx_create_raw_socket(ps_module_ctx_t *ctx, uint8_t af, uint8_t proto)
@@ -219,6 +224,7 @@ static void ctx_log(ps_module_ctx_t *ctx, int level, const char *fmt, ...)
 static int ctx_close_pcap(ps_module_ctx_t *ctx, int handle)
 {
     (void)ctx;
+    ps_module_registry_set_exclusive(&g_registry, handle, NULL);
     return ps_priv_client_close_pcap(&g_priv, (uint16_t)handle);
 }
 

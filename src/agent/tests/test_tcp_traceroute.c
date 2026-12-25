@@ -22,6 +22,8 @@
 #define PS_TCP_TRACEROUTE_TESTING 1
 
 /* Pull in the implementation */
+#include <net/if.h>
+#include <sys/time.h>
 #include "../src/modules/tcp_traceroute.c"
 
 /* ------------------------------------------------------------------ */
@@ -488,9 +490,286 @@ static void test_tcp_unreachable_ends_trace(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* A path that replied and then goes dark stops after 12 silent hops with
+ * reason=dead_gap, same rule as icmp/paris and dublin. */
+static void test_tcp_dead_gap_stops_trace(void)
+{
+    printf("test_tcp_dead_gap_stops_trace:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "TG");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.2");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+
+    /* Hop 1 answers (time exceeded quoting our SYN, seq = hop). */
+    uint8_t pkt[56]; memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a; inet_pton(AF_INET, "10.7.7.7", &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = 11; pkt[21] = 0;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_TCP;
+    inet_pton(AF_INET, "127.0.0.2", &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(port), dp = htons(443); uint32_t sq = htonl(1);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2); memcpy(pkt + 52, &sq, 4);
+    tcp_tr_on_response(&ctx, pkt, sizeof(pkt), 0, st->icmp_sock4);
+    CHECK(st->jobs[0].active && st->jobs[0].cur_hop == 2, "tcp dead gap: hop 1 answered, now probing hop 2");
+
+    /* 11 silent hops: still running. */
+    for (int i = 0; i < 11; i++) tcp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(st->jobs[0].active, "tcp dead gap: 11 silent hops do not stop the trace");
+    /* The 12th silent hop ends it. */
+    tcp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(!st->jobs[0].active, "tcp dead gap: 12 silent hops stop the trace");
+    int dead = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"reason\":\"dead_gap\"")) dead = 1;
+    CHECK(dead, "tcp dead gap: complete reason=dead_gap");
+    tcp_tr_shutdown(&ctx);
+}
+
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_tcp_failed_start_completes(void)
+{
+    printf("test_tcp_failed_start_completes:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "T6");
+    snprintf(r.destination, sizeof(r.destination), "2001:db8::1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 6; r.tcp_port = 443;
+    CHECK(tcp_tr_on_job(&ctx, &r) == -1, "tcp fail: IPv6 returns -1");
+    int done = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"job_id\":\"T6\"") &&
+            strstr(g_tpub[i].json, "\"reason\":\"error\",\"error\":\"ipv6_unsupported\"")) done = 1;
+    CHECK(done, "tcp fail: complete reason=error, error=ipv6_unsupported");
+    tcp_tr_shutdown(&ctx);
+}
+
+/* ---- Receiving SYN-ACK/RST through pcap (BSD/macOS raw sockets never see TCP) ---- */
+
+static void test_strip_link_header(void)
+{
+    printf("test_strip_link_header:\n");
+    uint8_t ip[24]; memset(ip, 0, sizeof(ip)); ip[0] = 0x45; ip[9] = IPPROTO_TCP;
+    uint8_t eth[14 + 24]; memset(eth, 0, sizeof(eth));
+    eth[12] = 0x08; eth[13] = 0x00; memcpy(eth + 14, ip, sizeof(ip));
+    uint8_t nul[4 + 24]; memset(nul, 0, sizeof(nul));
+    nul[0] = 2; memcpy(nul + 4, ip, sizeof(ip));          /* DLT_NULL: AF_INET host order */
+    uint32_t off = 99;
+    CHECK(tcp_strip_link(eth, sizeof(eth), &off) == 1 && off == 14, "link: ethernet header is 14 bytes");
+    CHECK(tcp_strip_link(nul, sizeof(nul), &off) == 1 && off == 4, "link: loopback header is 4 bytes");
+    CHECK(tcp_strip_link(ip, sizeof(ip), &off) == 1 && off == 0, "link: bare IPv4 has no header");
+    uint8_t junk[40]; memset(junk, 0xff, sizeof(junk));
+    CHECK(tcp_strip_link(junk, sizeof(junk), &off) == 0, "link: garbage rejected");
+    CHECK(tcp_strip_link(ip, 3, &off) == 0, "link: too short rejected");
+}
+
+static void test_iface_for_src4(void)
+{
+    printf("test_iface_for_src4:\n");
+    struct in_addr lo; inet_pton(AF_INET, "127.0.0.1", &lo);
+    char name[32] = {0};
+    CHECK(tcp_iface_for_src4(&lo, name, sizeof(name)) == 0 && name[0] != '\0',
+          "iface: loopback address maps to an interface");
+    CHECK(if_nametoindex(name) != 0, "iface: the returned name is a real interface");
+    struct in_addr none; inet_pton(AF_INET, "203.0.113.200", &none);
+    CHECK(tcp_iface_for_src4(&none, name, sizeof(name)) != 0, "iface: unassigned address -> error");
+}
+
+#ifdef PS_TCP_RX_VIA_PCAP
+static int g_open_n, g_close_n, g_open_handle = 41;
+static char g_open_iface[32], g_open_filter[512];
+static int t_open_pcap(ps_module_ctx_t *c, const char *iface, const char *f, uint32_t snap)
+{
+    (void)c; (void)snap;
+    g_open_n++;
+    snprintf(g_open_iface, sizeof(g_open_iface), "%s", iface);
+    snprintf(g_open_filter, sizeof(g_open_filter), "%s", f);
+    return g_open_handle;
+}
+static int t_close_pcap(ps_module_ctx_t *c, int h) { (void)c; (void)h; g_close_n++; return 0; }
+
+static void test_pcap_receive_path(void)
+{
+    printf("test_pcap_receive_path:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    ctx.open_pcap = t_open_pcap; ctx.close_pcap = t_close_pcap;
+    g_tpub_n = g_thandle = 0; g_open_n = g_close_n = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "P1");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    CHECK(g_open_n == 1, "pcap: first job opens one capture handle");
+    CHECK(strncmp(g_open_filter, "tcp and ", 8) == 0 && strstr(g_open_filter, "tcp-syn") && strstr(g_open_filter, "tcp-rst"),
+          "pcap: filter selects SYN/RST segments");
+    char range[48]; snprintf(range, sizeof(range), "%d-%d", TCP_TR_BASE_SRC_PORT, TCP_TR_BASE_SRC_PORT + TCP_TR_MAX_JOBS - 1);
+    CHECK(strstr(g_open_filter, range) != NULL, "pcap: filter limited to our source-port range");
+    CHECK(g_open_iface[0] != '\0', "pcap: opened on the egress interface");
+
+    snprintf(r.job_id, sizeof(r.job_id), "P2");
+    tcp_tr_on_job(&ctx, &r);
+    CHECK(g_open_n == 1, "pcap: a second job on the same interface shares the handle");
+
+    /* A SYN-ACK for hop 1 (ack = 2) arriving as a loopback-framed pcap packet. */
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint8_t ip[40]; uint32_t n = mk_tcp_reply(ip, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    uint8_t fr[64]; memset(fr, 0, sizeof(fr)); fr[0] = 2; memcpy(fr + 4, ip, n);
+
+    tcp_tr_on_packet(&ctx, fr, 4 + n, 0, g_open_handle + 1);
+    CHECK(st->jobs[0].active, "pcap: packet from another capture handle ignored");
+    tcp_tr_on_packet(&ctx, fr, 4 + n, 0, g_open_handle);
+    CHECK(!st->jobs[0].active, "pcap: SYN-ACK on our handle completes the job");
+    int reached = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"job_id\":\"P1\"") &&
+            strstr(g_tpub[i].json, "\"reached_destination\":true")) reached = 1;
+    CHECK(reached, "pcap: reached_destination true");
+
+    tcp_tr_shutdown(&ctx);
+    CHECK(g_close_n == 1, "pcap: shutdown closes the capture handle");
+}
+
+/* Capture delay must not inflate the destination hop's RTT: the packet's own
+ * timestamp says how stale it is by the time on_packet sees it. */
+static double last_hop_rtt(const char *job)
+{
+    for (int i = g_tpub_n - 1; i >= 0; i--) {
+        if (strcmp(g_tpub[i].ch, "traceroute.hop") != 0 || !strstr(g_tpub[i].json, job)) continue;
+        const char *p = strstr(g_tpub[i].json, "\"rtts\":[");
+        if (p) return strtod(p + 8, NULL);
+    }
+    return -1.0;
+}
+
+static void test_pcap_variants(void)
+{
+    printf("test_pcap_variants:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    ctx.open_pcap = t_open_pcap; ctx.close_pcap = t_close_pcap;
+    g_tpub_n = g_thandle = 0; g_open_n = g_close_n = 0;
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.1");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+
+    /* Ethernet-framed SYN-ACK with IP options (header length 24). */
+    snprintf(r.job_id, sizeof(r.job_id), "V1");
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint8_t plain[40]; uint32_t n = mk_tcp_reply(plain, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    uint8_t opt[44]; memset(opt, 0, sizeof(opt));
+    memcpy(opt, plain, 20); opt[0] = 0x46;               /* IHL 6: four option bytes */
+    memcpy(opt + 24, plain + 20, n - 20);
+    uint8_t eth[14 + 44]; memset(eth, 0, sizeof(eth));
+    eth[12] = 0x08; eth[13] = 0x00; memcpy(eth + 14, opt, sizeof(opt));
+    tcp_tr_on_packet(&ctx, eth, 14 + sizeof(opt), 0, g_open_handle);
+    CHECK(!st->jobs[0].active, "variants: Ethernet frame with IP options completes the job");
+
+    /* RTT excludes capture delay. */
+    g_tpub_n = 0;
+    snprintf(r.job_id, sizeof(r.job_id), "V2");
+    tcp_tr_on_job(&ctx, &r);
+    j = &st->jobs[0];
+    port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint64_t wall_now;
+    { struct timeval tv; gettimeofday(&tv, NULL); wall_now = (uint64_t)tv.tv_sec * 1000000ULL + tv.tv_usec; }
+    for (int k = 0; k < TCP_TR_PROBES; k++) if (j->probes[k].sent_usec) j->probes[k].sent_usec -= 100000; /* sent 100 ms ago */
+    n = mk_tcp_reply(plain, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
+    uint8_t fr[64]; memset(fr, 0, sizeof(fr)); fr[0] = 2; memcpy(fr + 4, plain, n);
+    tcp_tr_on_packet(&ctx, fr, 4 + n, wall_now - 40000 /* captured 40 ms ago */, g_open_handle);
+    double rtt = last_hop_rtt("V2");
+    CHECK(rtt > 50.0 && rtt < 75.0, "variants: RTT is about 60 ms (100 ms since send minus 40 ms capture lag)");
+
+    /* An open failure leaves the job running on the old behaviour. */
+    tcp_tr_shutdown(&ctx);
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    ctx.open_pcap = t_open_pcap; ctx.close_pcap = t_close_pcap;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    st = ctx.userdata;
+    g_open_handle = -1;
+    snprintf(r.job_id, sizeof(r.job_id), "V3");
+    CHECK(tcp_tr_on_job(&ctx, &r) == 0 && st->jobs[0].active, "variants: capture open failure does not fail the job");
+    CHECK(st->ncaps == 0, "variants: a failed open records no handle");
+    g_open_handle = 41;
+    tcp_tr_shutdown(&ctx);
+}
+#endif
+
+
+static int t_fail_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return -1; }
+
+static void test_tcp_failed_start_causes(void)
+{
+    printf("test_tcp_failed_start_causes:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "DNS");
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");
+    snprintf(r.destination, sizeof(r.destination), "%s", longname);
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    CHECK(tcp_tr_on_job(&ctx, &r) == -1, "tcp dns: returns -1");
+    int dns = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"error\":\"dns_failed\"")) dns = 1;
+    CHECK(dns, "tcp dns: error=dns_failed");
+    tcp_tr_shutdown(&ctx);
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_fail_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    snprintf(r.job_id, sizeof(r.job_id), "SOCK");
+    snprintf(r.destination, sizeof(r.destination), "192.0.2.73");
+    CHECK(tcp_tr_on_job(&ctx, &r) == -1, "tcp sock: returns -1");
+    int sk = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, "traceroute.complete") == 0 &&
+            strstr(g_tpub[i].json, "\"error\":\"no_socket\"")) sk = 1;
+    CHECK(sk, "tcp sock: error=no_socket");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
+    test_tcp_failed_start_causes();
+    test_tcp_failed_start_completes();
 
     test_tcp_checksum();
     test_parse_icmp_time_exceeded_with_tcp();
@@ -501,6 +780,13 @@ int main(void)
     test_learn_src_loopback();
     test_synack_validation();
     test_tcp_unreachable_ends_trace();
+    test_tcp_dead_gap_stops_trace();
+    test_strip_link_header();
+    test_iface_for_src4();
+#ifdef PS_TCP_RX_VIA_PCAP
+    test_pcap_receive_path();
+    test_pcap_variants();
+#endif
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

@@ -36,6 +36,7 @@
 #include "json.h"
 #include "rdns.h"
 #include "log.h"
+#include "traceroute_fail.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -229,7 +230,10 @@ struct dublin_parse_result {
     int      is_time_exceeded;   /* 1 = TTL expired, 0 = port unreachable */
     uint16_t src_port;           /* inner UDP src port (= flow's src_port) */
     uint16_t dst_port;           /* inner UDP dst port (fixed) */
-    uint16_t inner_ip_id;        /* quoted IP ID: encodes (job, TTL) */
+    uint16_t inner_ip_id;        /* quoted IP ID: encodes (job, TTL); 0 if a translator zeroed it */
+    int      has_payload;        /* the reply quotes the 4-byte UDP payload (flow, hop) */
+    uint16_t payload_flow;       /* quoted payload: flow id */
+    uint16_t payload_hop;        /* quoted payload: hop (TTL) */
     int      is_unreach_other;   /* dest-unreachable other than port-unreachable */
     char     src_addr[64];       /* source address of outer ICMP response */
     char     inner_dst[64];      /* quoted original destination */
@@ -296,6 +300,20 @@ static struct dublin_parse_result parse_dublin_icmpv4(const uint8_t *pkt,
     memcpy(&dp, inner_udp + 2, 2);
     res.src_port = ntohs(sp);
     res.dst_port = ntohs(dp);
+
+    /* RFC 792 only requires 8 bytes of the original datagram, but most routers
+     * quote more. When the 4-byte payload (flow, hop) is there, it survives
+     * IPv4/IPv6 translation, which rewrites or zeroes the IP ID. */
+    if ((uint32_t)(8 + inner_hl + 8 + 4) <= icmp_len) {
+        uint16_t pf, ph;
+        memcpy(&pf, inner_udp + 8, 2);
+        memcpy(&ph, inner_udp + 10, 2);
+        res.payload_flow = ntohs(pf);
+        res.payload_hop  = ntohs(ph);
+        /* Hop 0 is never a real TTL: a router that quotes IP+8 bytes and
+         * zero-pads the rest (RFC 4884 style) is not quoting our payload. */
+        res.has_payload  = res.payload_hop != 0;
+    }
 
     res.is_time_exceeded = is_time_exceeded ? 1 : 0;
     res.is_unreach_other = is_unreach_other;
@@ -734,6 +752,29 @@ static void dublin_shutdown(ps_module_ctx_t *ctx)
     ps_info("dublin_traceroute: shutdown");
 }
 
+/* A claimed job that cannot start ends on both completion channels, so a
+ * client waiting on dublin.complete does not hang either. */
+static void dublin_publish_failure(ps_module_ctx_t *ctx, const struct ps_job *job, const char *error)
+{
+    ps_tr_publish_failure(ctx, job, error);
+    if (!ctx || !ctx->publish || !job) return;
+    char buf[4096];
+    struct ps_json j;
+    ps_json_init(&j, buf, sizeof(buf));
+    ps_json_object_begin(&j);
+    ps_json_key_string(&j, "job_id",              job->job_id);
+    ps_json_key_string(&j, "destination",         job->destination);
+    ps_json_key_bool  (&j, "reached_destination", 0);
+    ps_json_key_int   (&j, "flow_count",          0);
+    ps_json_key_int   (&j, "unique_paths",        0);
+    ps_json_array_begin(&j, "paths");
+    ps_json_array_end(&j);
+    ps_json_key_string(&j, "error",               error);
+    ps_json_object_end(&j);
+    if (ps_json_finish(&j) > 0)
+        ctx->publish(ctx, "dublin.complete", buf, (uint32_t)j.len);
+}
+
 static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 {
     struct dublin_state *st = (struct dublin_state *)ctx->userdata;
@@ -745,6 +786,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     if (st->send_sock4 < 0 || st->recv_sock4 < 0) {
         ps_warn("dublin_traceroute: sockets not ready, dropping job '%s'", job->job_id);
+        dublin_publish_failure(ctx, job, "no_socket");
         return -1;
     }
 
@@ -752,6 +794,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("dublin_traceroute: all %d job slots busy, dropping job '%s'",
                 DUBLIN_MAX_JOBS, job->job_id);
+        dublin_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -765,6 +808,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("dublin_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
+        dublin_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -826,8 +870,8 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (pr.dst_port != DUBLIN_BASE_DST_PORT) return;
 
-    /* Find the job: (src_port of its current flow, quoted destination,
-     * quoted IP ID == this job's id for the TTL in flight). */
+    /* Find the job: (src_port of its current flow, quoted destination, and
+     * either the quoted payload or the quoted IP ID naming the probe in flight). */
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
         if (!tj->active) continue;
@@ -838,7 +882,20 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         /* Match src_port against current flow */
         if (pr.src_port != tj->flows[tj->cur_flow].src_port) continue;
         if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
-        if (pr.inner_ip_id != dublin_ip_id(tj->job_index, tj->cur_hop)) continue;
+        /* Attribute the reply to the probe in flight. Either proof is enough:
+         *   - the quoted payload (flow, hop) names this probe, or
+         *   - the quoted IP ID is non-zero and equals (job, TTL).
+         * A zero IP ID means a translator (464XLAT / NAT64, e.g. a carrier's
+         * 192.0.0.1) rewrote it; with no payload to check either, accept on
+         * ports + destination, since one probe per job is in flight. A payload
+         * that names a different probe, with no valid ID, is a stale reply. */
+        const int payload_ok = pr.has_payload &&
+                               pr.payload_flow == (uint16_t)tj->cur_flow &&
+                               pr.payload_hop  == (uint16_t)tj->cur_hop;
+        const int id_ok      = pr.inner_ip_id != 0 &&
+                               pr.inner_ip_id == dublin_ip_id(tj->job_index, tj->cur_hop);
+        const int untagged   = !pr.has_payload && pr.inner_ip_id == 0;
+        if (!payload_ok && !id_ok && !untagged) continue;
 
         uint64_t now = ps_platform_now_usec();
         tj->probe_replied = 1;

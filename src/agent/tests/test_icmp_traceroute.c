@@ -490,9 +490,59 @@ static void test_ipv6_hop_address(void)
     tr_shutdown(&ctx);
 }
 
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_failed_start_completes(void)
+{
+    printf("test_failed_start_completes:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    for (int i = 0; i < ICMP_TR_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = make_job(id, "192.0.2.60", "icmp");
+        tr_on_job(&ctx, &f);
+    }
+    struct ps_job over = make_job("OVER", "192.0.2.60", "icmp");
+    CHECK(tr_on_job(&ctx, &over) == -1, "icmp fail: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"OVER\"") == 1, "icmp fail: complete published");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"error\",\"error\":\"no_job_slots\"") == 1,
+          "icmp fail: reason=error, error=no_job_slots");
+    CHECK(count_pub("traceroute.complete", "\"reached_destination\":false") >= 1, "icmp fail: not reached");
+    tr_shutdown(&ctx);
+}
+
+
+static int fail_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return -1; }
+
+/* No resolvable name, or no raw socket: the claimed job must still complete
+ * with reason=error and the specific cause. */
+static void test_failed_start_causes(void)
+{
+    printf("test_failed_start_causes:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");   /* label > 63 chars: rejected by the resolver offline */
+    struct ps_job d = make_job("DNS", longname, "icmp");
+    CHECK(tr_on_job(&ctx, &d) == -1, "icmp dns: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"DNS\"") == 1 &&
+          count_pub("traceroute.complete", "\"error\":\"dns_failed\"") == 1, "icmp dns: error=dns_failed");
+    tr_shutdown(&ctx);
+
+    fake_ctx_init(&ctx); ctx.create_raw_socket = fail_create_raw;
+    tr_init(&ctx);
+    struct ps_job s = make_job("SOCK", "192.0.2.70", "icmp");
+    CHECK(tr_on_job(&ctx, &s) == -1, "icmp sock: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"no_socket\"") == 1, "icmp sock: error=no_socket");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
+    test_failed_start_causes();
+    test_failed_start_completes();
 
     test_icmpv4_checksum();
     test_parse_time_exceeded_v4();

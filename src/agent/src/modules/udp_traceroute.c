@@ -28,6 +28,7 @@
 #include "json.h"
 #include "rdns.h"
 #include "log.h"
+#include "traceroute_fail.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -37,6 +38,8 @@
 #define UDP_TR_MAX_JOBS      64
 #define UDP_TR_PROBES        3
 #define UDP_TR_TIMEOUT_USEC  (3 * 1000000ULL)   /* 3 seconds */
+#define UDP_TR_MAX_DEAD_GAP  12   /* stop once N consecutive hops go dark after the path replied
+                                    * (same threshold as icmp/paris and dublin) */
 #define UDP_TR_SRC_PORT      0x5053              /* "PS": base source port; job slot i uses
                                                   * UDP_TR_SRC_PORT + i so replies identify
                                                   * the job (review H7) */
@@ -80,6 +83,8 @@ struct udp_trace_job {
     int      probes_replied;        /* count of replies received for cur_hop */
 
     int      reached;               /* destination responded (port unreachable) */
+    int      any_reply_seen;        /* the path has replied at least once (arms the dead-gap stop) */
+    int      consec_dead_hops;      /* consecutive silent hops after any_reply_seen */
     uint16_t src_port;              /* per-job source port: UDP_TR_SRC_PORT + slot */
 };
 
@@ -595,9 +600,14 @@ static void udp_advance_hop(ps_module_ctx_t *ctx, struct udp_tr_state *st,
                     is_filtered, kind,
                     pr ? pr->icmp_type : -1, pr ? pr->icmp_code : 0);
 
-    if (job->reached || unreach || job->cur_hop >= job->max_hops) {
+    const int answered = !is_filtered && hop_addr && hop_addr[0];
+    if (answered) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
+    else if (job->any_reply_seen) { job->consec_dead_hops++; }
+    const int dead_gap = job->any_reply_seen && job->consec_dead_hops >= UDP_TR_MAX_DEAD_GAP;
+    if (job->reached || unreach || dead_gap || job->cur_hop >= job->max_hops) {
         const char *reason = unreach ? "unreachable"
-                           : job->reached ? "reached" : "max_hops";
+                           : job->reached ? "reached"
+                           : dead_gap ? "dead_gap" : "max_hops";
         udp_publish_complete(ctx, job, job->reached, job->cur_hop, reason);
         memset(job, 0, sizeof(*job));
         return;
@@ -685,6 +695,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("udp_traceroute: all %d job slots busy, dropping job '%s'",
                 UDP_TR_MAX_JOBS, job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -702,6 +713,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("udp_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
+        ps_tr_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -723,10 +735,12 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     /* Check we have the required sockets */
     if (tj->af == AF_INET && (st->send_sock4 < 0 || st->recv_sock4 < 0)) {
         ps_warn("udp_traceroute: missing IPv4 sockets for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
     if (tj->af == AF_INET6 && (st->send_sock6 < 0 || st->recv_sock6 < 0)) {
         ps_warn("udp_traceroute: missing IPv6 sockets for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
 

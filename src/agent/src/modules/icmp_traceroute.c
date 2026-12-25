@@ -31,6 +31,7 @@
 #include "json.h"
 #include "rdns.h"
 #include "log.h"
+#include "traceroute_fail.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -807,6 +808,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("icmp_traceroute: all %d job slots busy, dropping job '%s'",
                 ICMP_TR_MAX_JOBS, job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -828,6 +830,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("icmp_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
+        ps_tr_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -851,10 +854,12 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     /* Check we have the right socket */
     if (tj->af == AF_INET && st->sock4 < 0) {
         ps_warn("icmp_traceroute: no IPv4 socket for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
     if (tj->af == AF_INET6 && st->sock6 < 0) {
         ps_warn("icmp_traceroute: no IPv6 socket for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
 

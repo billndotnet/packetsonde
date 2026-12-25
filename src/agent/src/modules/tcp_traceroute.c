@@ -27,11 +27,15 @@
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <ifaddrs.h>
+#include <sys/time.h>
+#include <net/if.h>
 
 #include "packetsonde/module_api.h"
 #include "json.h"
 #include "rdns.h"
 #include "log.h"
+#include "traceroute_fail.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -39,8 +43,19 @@
 /* ------------------------------------------------------------------ */
 
 #define TCP_TR_MAX_JOBS       64
+#define TCP_TR_MAX_CAPS       4      /* shared pcap handles, one per egress interface */
+
+/* BSD-derived kernels (macOS included) never hand inbound TCP segments to a raw
+ * socket, so SYN-ACK/RST from the destination are invisible there. Receive them
+ * through a pcap handle instead. Linux raw sockets do see TCP. */
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
+    defined(__NetBSD__) || defined(__DragonFly__)
+#  define PS_TCP_RX_VIA_PCAP 1
+#endif
 #define TCP_TR_PROBES         3
 #define TCP_TR_TIMEOUT_USEC   (3 * 1000000ULL)   /* 3 seconds */
+#define TCP_TR_MAX_DEAD_GAP  12   /* stop once N consecutive hops go dark after the path replied
+                                    * (same threshold as icmp/paris and dublin) */
 #define TCP_TR_BASE_SRC_PORT  0x5053              /* "PS" — job_index added */
 #define TCP_TR_DEFAULT_PORT   443
 #define TCP_TR_DEFAULT_HOPS   30
@@ -82,6 +97,8 @@ struct tcp_trace_job {
     int      probes_replied;         /* count of replies received for cur_hop */
 
     int      reached;                /* destination responded */
+    int      any_reply_seen;         /* the path has replied at least once (arms the dead-gap stop) */
+    int      consec_dead_hops;       /* consecutive silent hops after any_reply_seen */
     struct in_addr src4;             /* our source address toward dest (0 = unknown) */
 };
 
@@ -90,6 +107,8 @@ struct tcp_tr_state {
     int            tcp_sock6;   /* TCP raw socket for IPv6 sending, -1 if unavailable */
     int            icmp_sock4;  /* ICMP raw socket for IPv4 receiving */
     int            icmp_sock6;  /* ICMPv6 raw socket for IPv6 receiving */
+    int            ncaps;       /* open pcap handles (SYN-ACK/RST receive path) */
+    struct { int handle; char iface[32]; } caps[TCP_TR_MAX_CAPS];
     struct tcp_trace_job jobs[TCP_TR_MAX_JOBS];
 };
 
@@ -564,9 +583,14 @@ static void tcp_advance_hop(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
                     is_filtered, pr);
 
     const int unreach = pr && pr->is_unreach;
-    if (job->reached || unreach || job->cur_hop >= job->max_hops) {
+    const int answered = !is_filtered && hop_addr && hop_addr[0];
+    if (answered) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
+    else if (job->any_reply_seen) { job->consec_dead_hops++; }
+    const int dead_gap = job->any_reply_seen && job->consec_dead_hops >= TCP_TR_MAX_DEAD_GAP;
+    if (job->reached || unreach || dead_gap || job->cur_hop >= job->max_hops) {
         const char *reason = unreach && !job->reached ? "unreachable"
-                           : job->reached ? "reached" : "max_hops";
+                           : job->reached ? "reached"
+                           : dead_gap ? "dead_gap" : "max_hops";
         tcp_publish_complete(ctx, job, job->reached, job->cur_hop, reason);
         memset(job, 0, sizeof(*job));  /* free the slot */
         return;
@@ -594,6 +618,7 @@ static int tcp_tr_init(ps_module_ctx_t *ctx)
     st->tcp_sock6  = -1;
     st->icmp_sock4 = -1;
     st->icmp_sock6 = -1;
+    st->ncaps      = 0;
 
     /* TCP raw socket for sending SYN probes (IPv4) */
     st->tcp_sock4 = ctx->create_raw_socket(ctx, AF_INET, IPPROTO_TCP);
@@ -629,10 +654,16 @@ static int tcp_tr_init(ps_module_ctx_t *ctx)
 
 static void tcp_tr_shutdown(ps_module_ctx_t *ctx)
 {
+    struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
+    if (st && ctx->close_pcap)
+        for (int i = 0; i < st->ncaps; i++) ctx->close_pcap(ctx, st->caps[i].handle);
     free(ctx->userdata);
     ctx->userdata = NULL;
     ps_info("tcp_traceroute: shutdown");
 }
+
+static void tcp_ensure_capture(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
+                               const struct in_addr *src4);
 
 static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 {
@@ -648,6 +679,7 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (!tj) {
         ps_warn("tcp_traceroute: all %d job slots busy, dropping job '%s'",
                 TCP_TR_MAX_JOBS, job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_job_slots");
         return -1;
     }
 
@@ -668,6 +700,7 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     if (rc != 0) {
         ps_warn("tcp_traceroute: getaddrinfo('%s') failed: %s",
                 job->destination, gai_strerror(rc));
+        ps_tr_publish_failure(ctx, job, "dns_failed");
         return -1;
     }
 
@@ -690,11 +723,13 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     /* Check we have the right send socket */
     if (tj->af == AF_INET && st->tcp_sock4 < 0) {
         ps_warn("tcp_traceroute: no IPv4 TCP socket for job '%s'", job->job_id);
+        ps_tr_publish_failure(ctx, job, "no_socket");
         return -1;
     }
     if (tj->af == AF_INET6) {
         ps_warn("tcp_traceroute: IPv6 TCP traceroute not yet supported for job '%s'",
                 job->job_id);
+        ps_tr_publish_failure(ctx, job, "ipv6_unsupported");
         return -1;
     }
 
@@ -715,8 +750,154 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
             tj->job_id, tj->destination, tj->dest_addr_str, tj->max_hops, tj->tcp_port,
             tj->af == AF_INET ? "IPv4" : "IPv6");
 
+    tcp_ensure_capture(ctx, st, &tj->src4);
     tcp_send_probes(ctx, st, tj);
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* SYN-ACK / RST receive path (shared by raw socket and pcap)           */
+/* ------------------------------------------------------------------ */
+
+/* Strip a capture link-layer header from an IPv4 packet. Returns 1 and the
+ * offset of the IP header, or 0 if no IPv4 header is found. Handles Ethernet
+ * (14 bytes), BSD loopback / utun (4-byte address family) and bare IP. */
+static int tcp_strip_link(const uint8_t *pkt, uint32_t len, uint32_t *off)
+{
+    if (len >= 14 + 20 && pkt[12] == 0x08 && pkt[13] == 0x00 && (pkt[14] >> 4) == 4) {
+        *off = 14; return 1;
+    }
+    if (len >= 4 + 20 && (pkt[4] >> 4) == 4 && (pkt[0] == 2 || pkt[3] == 2)) {
+        *off = 4; return 1;
+    }
+    if (len >= 20 && (pkt[0] >> 4) == 4) { *off = 0; return 1; }
+    return 0;
+}
+
+/* Name of the interface that owns the IPv4 address src (the egress interface
+ * toward a destination, given the source address the kernel picked). */
+static int tcp_iface_for_src4(const struct in_addr *src, char *name, size_t cap)
+{
+    struct ifaddrs *ifa = NULL, *p;
+    if (getifaddrs(&ifa) != 0) return -1;
+    int rc = -1;
+    for (p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr != src->s_addr) continue;
+        snprintf(name, cap, "%s", p->ifa_name);
+        rc = 0;
+        break;
+    }
+    freeifaddrs(ifa);
+    return rc;
+}
+
+/* Handle a TCP segment from the destination (SYN-ACK or RST). pkt starts at
+ * the IPv4 header. Matches it to the job whose hop SYN it answers. lag_usec is
+ * how long the packet sat between capture and now (0 for the raw-socket path),
+ * subtracted from the RTT so buffering does not inflate it. */
+static void tcp_handle_tcp_reply(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
+                                 const uint8_t *pkt, uint32_t len, uint64_t lag_usec)
+{
+    /* TCP SYN-ACK or RST — destination reached */
+    struct tcp_parse_result pr = parse_tcp_reply_v4(pkt, len);
+    if (!pr.valid) return;
+
+    /* Match job by dst_port (which was our src_port) */
+    for (int i = 0; i < TCP_TR_MAX_JOBS; i++) {
+        struct tcp_trace_job *tj = &st->jobs[i];
+        if (!tj->active) continue;
+        if (tj->af != AF_INET) continue;
+
+        uint16_t expected_src_port = (uint16_t)(TCP_TR_BASE_SRC_PORT + tj->job_index);
+        if (pr.job_src_port != expected_src_port) continue;
+
+        /* It must come from the destination and acknowledge the SYN we
+         * sent for the hop in flight (seq = cur_hop, so ack = cur_hop+1).
+         * Otherwise any RST/SYN-ACK to our port range marked us reached. */
+        if (strcmp(pr.src_addr, tj->dest_addr_str) != 0) continue;
+        if (!pr.has_ack || pr.ack != (uint32_t)tj->cur_hop + 1u) continue;
+
+        uint64_t now = ps_platform_now_usec();
+        int recorded = 0;
+        for (int k = 0; k < TCP_TR_PROBES; k++) {
+            if (!tj->probes[k].replied && tj->probes[k].sent_usec > 0) {
+                tj->probes[k].replied = 1;
+                uint64_t el = now - tj->probes[k].sent_usec;
+                tj->probes[k].rtt_ms  = (double)(el > lag_usec ? el - lag_usec : 0) / 1000.0;
+                tj->probes_replied++;
+                recorded = 1;
+                break;
+            }
+        }
+        if (!recorded) continue;
+
+        tj->reached = 1;
+        tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, NULL);
+        break;
+    }
+}
+
+/* Open (once per egress interface) the capture handle that receives the
+ * destination's SYN-ACK/RST. No-op where raw sockets already see TCP. */
+static void tcp_ensure_capture(ps_module_ctx_t *ctx, struct tcp_tr_state *st,
+                               const struct in_addr *src4)
+{
+#ifdef PS_TCP_RX_VIA_PCAP
+    if (!ctx->open_pcap || !src4 || src4->s_addr == 0) return;
+    char iface[32];
+    if (tcp_iface_for_src4(src4, iface, sizeof(iface)) != 0) {
+        ps_warn("tcp_traceroute: no interface owns the source address; "
+                "SYN-ACK/RST from the destination cannot be received");
+        return;
+    }
+    for (int i = 0; i < st->ncaps; i++)
+        if (strcmp(st->caps[i].iface, iface) == 0) return;
+    if (st->ncaps >= TCP_TR_MAX_CAPS) {
+        ps_warn("tcp_traceroute: capture handle limit reached; no capture on %s", iface);
+        return;
+    }
+    char filter[256];
+    snprintf(filter, sizeof(filter),
+             "tcp and (tcp[tcpflags] & (tcp-syn|tcp-rst) != 0) and dst portrange %d-%d",
+             TCP_TR_BASE_SRC_PORT, TCP_TR_BASE_SRC_PORT + TCP_TR_MAX_JOBS - 1);
+    int h = ctx->open_pcap(ctx, iface, filter, 128);
+    if (h < 0) {
+        ps_warn("tcp_traceroute: could not open capture on %s; "
+                "the destination's SYN-ACK/RST will not be seen", iface);
+        return;
+    }
+    st->caps[st->ncaps].handle = h;
+    snprintf(st->caps[st->ncaps].iface, sizeof(st->caps[0].iface), "%s", iface);
+    st->ncaps++;
+    ps_info("tcp_traceroute: receiving SYN-ACK/RST via pcap handle=%d on %s", h, iface);
+#else
+    (void)ctx; (void)st; (void)src4;
+#endif
+}
+
+/* Packets from this module's own pcap handles: the destination's SYN-ACK/RST. */
+static void tcp_tr_on_packet(ps_module_ctx_t *ctx, const uint8_t *pkt, uint32_t len,
+                             uint64_t ts_usec, int handle_id)
+{
+    struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
+    if (!st) return;
+    int ours = 0;
+    for (int i = 0; i < st->ncaps; i++)
+        if (st->caps[i].handle == handle_id) { ours = 1; break; }
+    if (!ours) return;
+    uint32_t off = 0;
+    if (!tcp_strip_link(pkt, len, &off)) return;
+    /* ts_usec is the pcap capture time (wall clock); probe send times are on the
+     * platform's monotonic clock, so only the age of the packet is comparable. */
+    uint64_t lag = 0;
+    if (ts_usec != 0) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        uint64_t wall = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+        if (wall > ts_usec && wall - ts_usec < 5000000ULL) lag = wall - ts_usec;
+    }
+    tcp_handle_tcp_reply(ctx, st, pkt + off, len - off, lag);
 }
 
 static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
@@ -766,42 +947,7 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         }
 
     } else if (socket_id == st->tcp_sock4) {
-        /* TCP SYN-ACK or RST — destination reached */
-        struct tcp_parse_result pr = parse_tcp_reply_v4(pkt, len);
-        if (!pr.valid) return;
-
-        /* Match job by dst_port (which was our src_port) */
-        for (int i = 0; i < TCP_TR_MAX_JOBS; i++) {
-            struct tcp_trace_job *tj = &st->jobs[i];
-            if (!tj->active) continue;
-            if (tj->af != AF_INET) continue;
-
-            uint16_t expected_src_port = (uint16_t)(TCP_TR_BASE_SRC_PORT + tj->job_index);
-            if (pr.job_src_port != expected_src_port) continue;
-
-            /* It must come from the destination and acknowledge the SYN we
-             * sent for the hop in flight (seq = cur_hop, so ack = cur_hop+1).
-             * Otherwise any RST/SYN-ACK to our port range marked us reached. */
-            if (strcmp(pr.src_addr, tj->dest_addr_str) != 0) continue;
-            if (!pr.has_ack || pr.ack != (uint32_t)tj->cur_hop + 1u) continue;
-
-            uint64_t now = ps_platform_now_usec();
-            int recorded = 0;
-            for (int k = 0; k < TCP_TR_PROBES; k++) {
-                if (!tj->probes[k].replied && tj->probes[k].sent_usec > 0) {
-                    tj->probes[k].replied = 1;
-                    tj->probes[k].rtt_ms  = (double)(now - tj->probes[k].sent_usec) / 1000.0;
-                    tj->probes_replied++;
-                    recorded = 1;
-                    break;
-                }
-            }
-            if (!recorded) continue;
-
-            tj->reached = 1;
-            tcp_advance_hop(ctx, st, tj, pr.src_addr, 0 /* not filtered */, NULL);
-            break;
-        }
+        tcp_handle_tcp_reply(ctx, st, pkt, len, 0);
     }
     /* Other socket IDs are not ours */
 }
@@ -843,11 +989,11 @@ const ps_module_t ps_tcp_traceroute_module = {
     .name        = "tcp_traceroute",
     .description = "Dual-stack TCP SYN traceroute",
     .version     = "1.0",
-    .flags       = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW,
+    .flags       = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW | PS_MOD_NEEDS_PCAP,
 
     .init        = tcp_tr_init,
     .shutdown    = tcp_tr_shutdown,
-    .on_packet   = NULL,
+    .on_packet   = tcp_tr_on_packet,
     .on_job      = tcp_tr_on_job,
     .on_response = tcp_tr_on_response,
     .tick        = tcp_tr_tick,

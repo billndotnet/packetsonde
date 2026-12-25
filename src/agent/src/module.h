@@ -12,9 +12,13 @@ struct ps_module_instance {
     uint64_t            event_count;
 };
 
+#define PS_REG_MAX_HANDLES 16   /* pcap handle ids are privileged-worker slot indices */
+
 struct ps_module_registry {
     struct ps_module_instance instances[PS_MAX_MODULES];
     int count;
+    /* pcap handle -> sole recipient of its packets (NULL = shared capture). */
+    const ps_module_t *exclusive[PS_REG_MAX_HANDLES];
 };
 
 void ps_module_registry_init(struct ps_module_registry *reg);
@@ -32,6 +36,11 @@ void ps_module_registry_tick_all(struct ps_module_registry *reg, uint64_t now_us
  * written, or -1 if cap cannot hold even the empty reply. */
 int ps_module_registry_passive_list_json(const struct ps_module_registry *reg,
                                          char *buf, size_t cap);
+
+/* Make a pcap handle one module's alone (mod != NULL) or shared again (NULL).
+ * Out-of-range handle ids are ignored. */
+void ps_module_registry_set_exclusive(struct ps_module_registry *reg, int handle_id,
+                                      const ps_module_t *mod);
 
 void ps_module_registry_dispatch_packet(struct ps_module_registry *reg,
                                          const uint8_t *pkt, uint32_t len,

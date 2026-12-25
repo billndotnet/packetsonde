@@ -421,6 +421,31 @@ static void test_unreachable_ends_udp_trace(void)
     udp_tr_shutdown(&ctx);
 }
 
+/* A path that replied and then goes dark stops after 12 silent hops with
+ * reason=dead_gap, same rule as icmp/paris and dublin. */
+static void test_udp_dead_gap_stops_trace(void)
+{
+    printf("test_udp_dead_gap_stops_trace:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("UG", "192.0.2.78");
+    udp_tr_on_job(&ctx, &r);
+    struct udp_trace_job *j = ujob(st, "UG");
+    uint8_t pkt[64];
+    uint32_t n = make_reply_v4(pkt, "10.1.1.1", "192.0.2.78", ICMP_TYPE_TIME_EXCEEDED, 0,
+                               j->src_port, UDP_TR_BASE_DST_PORT + 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(ujob(st, "UG") && ujob(st, "UG")->cur_hop == 2, "udp dead gap: hop 1 answered, now probing hop 2");
+
+    for (int i = 0; i < 11; i++) udp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(ujob(st, "UG") != NULL, "udp dead gap: 11 silent hops do not stop the trace");
+    udp_tr_tick(&ctx, ps_platform_now_usec() + 4000000ULL);
+    CHECK(ujob(st, "UG") == NULL, "udp dead gap: 12 silent hops stop the trace");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"dead_gap\"") == 1, "udp dead gap: complete reason=dead_gap");
+    udp_tr_shutdown(&ctx);
+}
+
 #include "priv_protocol.h"
 /* Review H9: v6 UDP trace hop address from the worker's synthetic header. */
 static void test_ipv6_hop_address_udp(void)
@@ -457,9 +482,77 @@ static void test_ipv6_hop_address_udp(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_failed_start_completes_udp(void)
+{
+    printf("test_failed_start_completes_udp:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    for (int i = 0; i < UDP_TR_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = ujobreq(id, "192.0.2.61");
+        udp_tr_on_job(&ctx, &f);
+    }
+    struct ps_job over = ujobreq("OVER", "192.0.2.61");
+    CHECK(udp_tr_on_job(&ctx, &over) == -1, "udp fail: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"OVER\"") == 1, "udp fail: complete published");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"error\",\"error\":\"no_job_slots\"") == 1,
+          "udp fail: reason=error, error=no_job_slots");
+    udp_tr_shutdown(&ctx);
+}
+
+/* Backslashes double when JSON-escaped: a long hostile destination must not
+ * overflow the failure payload and silently swallow the completion. */
+static void test_failed_start_long_destination(void)
+{
+    printf("test_failed_start_long_destination:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    for (int i = 0; i < UDP_TR_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = ujobreq(id, "192.0.2.63");
+        udp_tr_on_job(&ctx, &f);
+    }
+    char dest[256];
+    memset(dest, '\\', 255); dest[255] = '\0';
+    struct ps_job over = ujobreq("LONG", dest);
+    CHECK(udp_tr_on_job(&ctx, &over) == -1, "long dest: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"LONG\"") == 1,
+          "long dest: failure completion still published");
+    udp_tr_shutdown(&ctx);
+}
+
+
+static int fail_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return -1; }
+
+static void test_failed_start_causes_udp(void)
+{
+    printf("test_failed_start_causes_udp:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");
+    struct ps_job d = ujobreq("DNS", longname);
+    CHECK(udp_tr_on_job(&ctx, &d) == -1, "udp dns: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"dns_failed\"") == 1, "udp dns: error=dns_failed");
+    udp_tr_shutdown(&ctx);
+
+    fake_ctx_init(&ctx); ctx.create_raw_socket = fail_create_raw;
+    udp_tr_init(&ctx);
+    struct ps_job s = ujobreq("SOCK", "192.0.2.71");
+    CHECK(udp_tr_on_job(&ctx, &s) == -1, "udp sock: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"no_socket\"") == 1, "udp sock: error=no_socket");
+    udp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_udp_traceroute ===\n");
+    test_failed_start_causes_udp();
+    test_failed_start_completes_udp();
+    test_failed_start_long_destination();
 
     test_parse_time_exceeded_with_udp();
     test_parse_port_unreachable();
@@ -468,6 +561,7 @@ int main(void)
     test_wrong_icmp_type_rejected();
     test_concurrent_jobs_demux();
     test_unreachable_ends_udp_trace();
+    test_udp_dead_gap_stops_trace();
     test_ipv6_hop_address_udp();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);

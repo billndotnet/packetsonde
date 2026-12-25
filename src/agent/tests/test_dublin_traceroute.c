@@ -159,6 +159,68 @@ static void test_concurrent_demux(void)
     dublin_shutdown(&ctx);
 }
 
+/* Carrier translators (464XLAT / NAT64 at 192.0.0.1) zero the quoted IP ID.
+ * The reply must still be matched by ports + destination, and when the
+ * quoted UDP payload (flow, hop) is present it must disambiguate. */
+static void test_translated_ip_id(void)
+{
+    printf("test_translated_ip_id:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("T", "192.0.2.90");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "T");
+
+    uint8_t pkt[64];
+    uint32_t n = mk(pkt, "192.0.0.1", "192.0.2.90", ICMP_TYPE_TIME_EXCEEDED, 0,
+                    j->flows[0].src_port, 0 /* translator zeroed the IP ID */);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 1, "translated: zero IP ID, no payload -> matched by ports");
+    CHECK(count_pub("traceroute.hop", "\"address\":\"192.0.0.1\"") == 1,
+          "translated: hop published for the translator address");
+
+    /* Quoted payload present: (flow, hop) must agree with the probe in flight. */
+    uint16_t fl = htons(1), wrong = htons(9), right = htons((uint16_t)j->cur_hop);
+    n = mk(pkt, "192.0.0.1", "192.0.2.90", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[1].src_port, 0);
+    /* payload sits right after the 8-byte inner UDP header at offset 56 */
+    uint8_t big[64]; memcpy(big, pkt, 56); memcpy(big + 56, &fl, 2); memcpy(big + 58, &wrong, 2);
+    dublin_on_response(&ctx, big, 60, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 1, "translated: quoted payload with wrong hop is ignored");
+    memcpy(big + 58, &right, 2);
+    dublin_on_response(&ctx, big, 60, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 2, "translated: quoted payload with right flow/hop accepted");
+    dublin_shutdown(&ctx);
+}
+
+/* Some routers quote only IP+8 bytes and zero-pad the quote (RFC 4884 style).
+ * The padding must not be mistaken for a (flow, hop) payload: a reply whose
+ * quoted IP ID is right must still match, and hop 0 is never a real TTL. */
+static void test_zero_padded_quote(void)
+{
+    printf("test_zero_padded_quote:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("Z", "192.0.2.91");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "Z");
+
+    uint8_t pkt[160];
+    memset(pkt, 0, sizeof(pkt));
+    uint32_t n = mk(pkt, "10.0.0.1", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0,
+                    j->flows[0].src_port, dublin_ip_id(j->job_index, 1));
+    (void)n;                      /* quote is zero-padded out to 156 bytes */
+    dublin_on_response(&ctx, pkt, 156, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 1, "padded quote: correct IP ID still matches");
+
+    memset(pkt, 0, sizeof(pkt));
+    mk(pkt, "192.0.0.1", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0, j->flows[1].src_port, 0);
+    dublin_on_response(&ctx, pkt, 156, 0, st->recv_sock4);
+    CHECK(j->cur_flow == 2, "padded quote: zero IP ID with zero payload matches on ports");
+    dublin_shutdown(&ctx);
+}
+
 /* Reached flows stop being probed; completion is also published on
  * traceroute.complete; admin-prohibited ends a flow (H12). */
 static void test_completion_and_unreach(void)
@@ -193,11 +255,61 @@ static void test_completion_and_unreach(void)
     dublin_shutdown(&ctx);
 }
 
+
+/* A job the module claims but cannot start must still end on
+ * traceroute.complete (reason=error), or the client waits forever. */
+static void test_failed_start_completes_dublin(void)
+{
+    printf("test_failed_start_completes_dublin:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
+        char id[16]; snprintf(id, sizeof(id), "F%d", i);
+        struct ps_job f = dreq(id, "192.0.2.62");
+        dublin_on_job(&ctx, &f);
+    }
+    struct ps_job over = dreq("OVER", "192.0.2.62");
+    CHECK(dublin_on_job(&ctx, &over) == -1, "dublin fail: no free slot returns -1");
+    CHECK(count_pub("traceroute.complete", "\"job_id\":\"OVER\"") == 1, "dublin fail: complete published");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"error\",\"error\":\"no_job_slots\"") == 1,
+          "dublin fail: reason=error, error=no_job_slots");
+    CHECK(count_pub("dublin.complete", "\"job_id\":\"OVER\"") == 1, "dublin fail: dublin.complete published too");
+    dublin_shutdown(&ctx);
+}
+
+
+static int fail_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
+{ (void)c; (void)af; (void)proto; return -1; }
+
+static void test_failed_start_causes_dublin(void)
+{
+    printf("test_failed_start_causes_dublin:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    char longname[96]; memset(longname, 'a', 70); strcpy(longname + 70, ".example");
+    struct ps_job d = dreq("DNS", longname);
+    CHECK(dublin_on_job(&ctx, &d) == -1, "dublin dns: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"dns_failed\"") == 1, "dublin dns: error=dns_failed");
+    CHECK(count_pub("dublin.complete", "\"error\":\"dns_failed\"") == 1, "dublin dns: dublin.complete too");
+    dublin_shutdown(&ctx);
+
+    fake_ctx_init(&ctx); ctx.create_raw_socket = fail_create_raw;
+    dublin_init(&ctx);
+    struct ps_job s = dreq("SOCK", "192.0.2.72");
+    CHECK(dublin_on_job(&ctx, &s) == -1, "dublin sock: returns -1");
+    CHECK(count_pub("traceroute.complete", "\"error\":\"no_socket\"") == 1, "dublin sock: error=no_socket");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
+    test_failed_start_causes_dublin();
+    test_failed_start_completes_dublin();
     test_flow_constant_across_ttls();
     test_concurrent_demux();
+    test_translated_ip_id();
+    test_zero_padded_quote();
     test_completion_and_unreach();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
