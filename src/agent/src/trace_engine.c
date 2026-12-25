@@ -70,12 +70,12 @@ static int is_terminal(const struct ps_tr_hop *h)
 }
 
 /* Publish the window up to `end` in order; returns 1 if the trace ended. */
-static int publish_window(struct ps_tr *t, int end)
+static int publish_window(struct ps_tr *t, int end, uint64_t now)
 {
     for (int ttl = t->cur_hop; ttl <= end; ttl++) {
         struct ps_tr_hop *h = &t->hops[ttl];
         h->published = 1;
-        t->ops->publish_hop(t, ttl, h);
+        t->ops->publish_hop(t, ttl, h, 0);
 
         if (h->replied) {
             t->any_reply_seen   = 1;
@@ -99,6 +99,7 @@ static int publish_window(struct ps_tr *t, int end)
                                : t->reached ? "reached"
                                : dead ? "dead_gap" : "max_hops";
             t->done = 1;
+            t->linger_until = now + PS_TR_LINGER_USEC;
             t->ops->publish_complete(t, t->reached, ttl, reason);
             return 1;
         }
@@ -136,7 +137,7 @@ static void resolve(struct ps_tr *t, uint64_t now)
         if (scheduled) { pump(t, now); return; }
     }
 
-    if (publish_window(t, end)) return;
+    if (publish_window(t, end, now)) return;
 
     t->cur_hop += PS_TR_WINDOW;
     schedule_window(t, now);
@@ -161,16 +162,35 @@ void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
     pump(t, now);
 }
 
+/* After a late reply, recount the silent run behind the last published hop,
+ * so the retry bound and the dead-gap stop see the path as it really is. */
+static void recount_silent(struct ps_tr *t)
+{
+    int run = 0, top = 0;
+    for (int ttl = t->max_hops; ttl >= 1; ttl--)
+        if (t->hops[ttl].published) { top = ttl; break; }
+    for (int ttl = top; ttl >= 1 && !t->hops[ttl].replied; ttl--) run++;
+    t->any_reply_seen   = 1;
+    t->silent_run       = run;
+    t->consec_dead_hops = run;
+}
+
+int ps_tr_alive(const struct ps_tr *t, uint64_t now)
+{
+    return !t->done || now < t->linger_until;
+}
+
 int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
                    const char *addr, int icmp_type, int icmp_code,
                    uint64_t rx_usec, uint64_t now)
 {
     if (ttl < 1 || ttl > t->max_hops) return 0;
-    if (t->done) return 0;
+    if (!ps_tr_alive(t, now)) return 0;
     struct ps_tr_hop *h = &t->hops[ttl];
     if (h->attempts == 0) return 0;          /* never probed */
     if (h->replied) return 1;                /* first reply wins */
-    if (h->published) return 0;              /* already final */
+    if (t->done && !h->published) return 0;  /* past the end of a finished trace */
+    const int late = h->published;           /* published silent: correct it */
 
     if (attempt < 0 || attempt >= h->attempts) attempt = h->attempts - 1;
     const uint64_t sent = h->sent_usec[attempt];
@@ -186,6 +206,11 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
         h->addr[sizeof(h->addr) - 1] = '\0';
     }
 
+    if (late) {
+        t->ops->publish_hop(t, ttl, h, 1);
+        if (!t->done) recount_silent(t);
+        return 1;
+    }
     resolve(t, now);
     return 1;
 }

@@ -61,7 +61,8 @@
 /* ------------------------------------------------------------------ */
 
 struct trace_job {
-    int      active;
+    int      active;              /* trace running */
+    int      lingering;           /* trace finished; slot kept for late replies */
     char     job_id[64];
     char     destination[256];    /* original destination string */
     char     dest_addr_str[64];   /* resolved numeric address */
@@ -488,9 +489,12 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
 /* Publishing                                                           */
 /* ------------------------------------------------------------------ */
 
+/* traceroute.hop. correction = 1 marks a late reply for a TTL that was
+ * already published as silent: same fields, plus "correction":true; the
+ * consumer replaces its hop for (job_id, hop_number). */
 static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
                         int hop_number, const struct ps_tr_hop *hop,
-                        const char *hostname)
+                        const char *hostname, int correction)
 {
     char buf[1024];
     struct ps_json j;
@@ -520,13 +524,15 @@ static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
             ps_json_key_int(&j, "icmp_code", hop->icmp_code);
         }
     }
+    if (correction) ps_json_key_bool(&j, "correction", 1);
     ps_json_object_end(&j);
 
     int jlen = ps_json_finish(&j);
     if (jlen > 0) {
         int clients = ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)jlen);
-        ps_info("icmp_traceroute: HOP %d %s (%s) → published to %d client(s)",
-                hop_number, addr, hostname ? hostname : "", clients);
+        ps_info("icmp_traceroute: HOP %d %s (%s)%s → published to %d client(s)",
+                hop_number, addr, hostname ? hostname : "",
+                correction ? " [late reply: correction]" : "", clients);
     } else {
         ps_warn("icmp_traceroute: JSON build failed for hop %d", hop_number);
     }
@@ -579,7 +585,7 @@ static uint16_t icmp_unique_id(const struct icmp_tr_state *st,
         int clash = 0;
         for (int i = 0; i < ICMP_TR_MAX_JOBS && !clash; i++) {
             const struct trace_job *o = &st->jobs[i];
-            if (o == self || !o->active) continue;
+            if (o == self || (!o->active && !o->lingering)) continue;
             if ((o->paris ? o->paris_id : o->probe_id) == cand) clash = 1;
         }
         if (!clash) return cand;
@@ -587,13 +593,17 @@ static uint16_t icmp_unique_id(const struct icmp_tr_state *st,
     return 1; /* unreachable: at most ICMP_TR_MAX_JOBS ids are in use */
 }
 
+/* A free slot, else the lingering slot closest to expiry (its late-reply
+ * grace is cut short), else NULL. */
 static struct trace_job *find_free_job(struct icmp_tr_state *st)
 {
+    struct trace_job *linger = NULL;
     for (int i = 0; i < ICMP_TR_MAX_JOBS; i++) {
-        if (!st->jobs[i].active)
-            return &st->jobs[i];
+        struct trace_job *j = &st->jobs[i];
+        if (!j->active && !j->lingering) return j;
+        if (j->lingering && (!linger || j->tr.linger_until < linger->tr.linger_until)) linger = j;
     }
-    return NULL;
+    return linger;
 }
 
 /* Engine op: send attempt `attempt` of the probe for `ttl`. */
@@ -637,13 +647,13 @@ static uint64_t icmp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now
 }
 
 /* Engine op: publish one hop. */
-static void icmp_tr_publish_hop(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop)
+static void icmp_tr_publish_hop(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop, int correction)
 {
     struct trace_job *job = (struct trace_job *)t->owner;
     char hostname[NI_MAXHOST];
     if (hop->replied && hop->addr[0] != '\0') resolve_hostname(job->af, hop->addr, hostname, sizeof(hostname));
     else                                       hostname[0] = '\0';
-    publish_hop(job->ctx, job, ttl, hop, hostname);
+    publish_hop(job->ctx, job, ttl, hop, hostname, correction);
 }
 
 /* Engine op: the trace ended. */
@@ -661,10 +671,12 @@ static const struct ps_tr_ops icmp_tr_ops = {
     .publish_complete = icmp_tr_publish_complete,
 };
 
-/* Free a job slot once its trace has ended. */
-static void icmp_tr_reap(struct trace_job *tj)
+/* A finished trace stops being `active` but keeps its slot (`lingering`)
+ * while it can still take late replies; then the slot is freed. */
+static void icmp_tr_reap(struct trace_job *tj, uint64_t now)
 {
-    if (tj->active && tj->tr.done) memset(tj, 0, sizeof(*tj));
+    if (tj->active && tj->tr.done) { tj->active = 0; tj->lingering = 1; }
+    if (tj->lingering && !ps_tr_alive(&tj->tr, now)) memset(tj, 0, sizeof(*tj));
 }
 
 /* ------------------------------------------------------------------ */
@@ -894,7 +906,7 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
      */
     for (int i = 0; i < ICMP_TR_MAX_JOBS; i++) {
         struct trace_job *tj = &st->jobs[i];
-        if (!tj->active) continue;
+        if (!tj->active && !tj->lingering) continue;
 
         /* Address family must match */
         if (tj->af != resp_af) continue;
@@ -921,7 +933,7 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         if (!ps_tr_on_reply(&tj->tr, ttl, attempt, kind, pr.src_addr,
                             pr.icmp_type, pr.icmp_code, rx, now))
             continue;
-        icmp_tr_reap(tj);
+        icmp_tr_reap(tj, now);
         break;
     }
 }
@@ -933,10 +945,10 @@ static void tr_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
 
     for (int i = 0; i < ICMP_TR_MAX_JOBS; i++) {
         struct trace_job *tj = &st->jobs[i];
-        if (!tj->active) continue;
+        if (!tj->active && !tj->lingering) continue;
 
         ps_tr_tick(&tj->tr, now_usec);
-        icmp_tr_reap(tj);
+        icmp_tr_reap(tj, now_usec);
     }
 }
 

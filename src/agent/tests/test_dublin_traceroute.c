@@ -271,6 +271,35 @@ static void test_dublin_retry_bounded(void)
     dublin_shutdown(&ctx);
 }
 
+/* Goal 2 item 3: a reply for a (flow, TTL) already published as silent
+ * produces a corrected traceroute.hop, without disturbing the walk. */
+static void test_dublin_late_correction(void)
+{
+    printf("test_dublin_late_correction:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("L", "192.0.2.85");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "L");
+    advance(&ctx, 800 + 800 + 1500 + 50);          /* flow 0 hop 1: silent after retries */
+    CHECK(j->cur_flow == 1, "dublin late: moved on to flow 1");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 1, "dublin late: flow 0 hop 1 published silent");
+
+    uint8_t pkt[64];
+    uint32_t n = mk_att(pkt, "10.0.0.7", "192.0.2.85", ICMP_TYPE_TIME_EXCEEDED, 0,
+                        j->flows[0].src_port, dublin_ip_id(j->job_index, 1), 0);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "dublin late: correction published");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":1,\"address\":\"10.0.0.7\"") == 1,
+          "dublin late: correction names the responder for TTL 1");
+    CHECK(count_pub("traceroute.hop", "\"flow_id\":0,\"flow_count\":6,\"flow_src_port\":33000,\"method\":\"dublin\",\"correction\":true") == 1,
+          "dublin late: correction carries the flow");
+    CHECK(j->cur_flow == 1 && j->cur_hop == 1, "dublin late: walk not disturbed");
+    CHECK(strcmp(j->flows[0].hop_ips[0], "10.0.0.7") == 0, "dublin late: path record updated");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
@@ -279,6 +308,7 @@ int main(void)
     test_completion_and_unreach();
     test_dublin_retry_silent();
     test_dublin_retry_bounded();
+    test_dublin_late_correction();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
     printf("All tests passed.\n");

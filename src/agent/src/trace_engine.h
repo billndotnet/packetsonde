@@ -17,6 +17,9 @@
  *     fewer than PS_TR_RETRY_MAX_SILENT consecutive hops have already gone
  *     silent. A dead tail therefore costs one timeout per window, as before.
  *   - Hops are published in TTL order once their window is final.
+ *   - A reply for a TTL that was already published as silent (a late reply)
+ *     is published again as a correction, also for PS_TR_LINGER_USEC after
+ *     the trace completed. A consumer replaces the hop with the same TTL.
  *
  * Time is always passed in by the caller (microseconds, monotonic), so the
  * engine is deterministic under test.
@@ -29,6 +32,7 @@
 #define PS_TR_MAX_TTL           64     /* per-TTL history depth; max_hops is clamped to this */
 #define PS_TR_RETRY_MAX_SILENT  3      /* retry only while fewer consecutive hops are silent */
 #define PS_TR_DEFAULT_DEAD_GAP  12     /* stop after this many silent hops once the path replied */
+#define PS_TR_LINGER_USEC       (3 * 1000000ULL) /* accept late replies this long after completion */
 
 enum ps_tr_kind {
     PS_TR_KIND_NONE = 0,
@@ -60,8 +64,9 @@ struct ps_tr_ops {
      * timestamp in usec if the transport knows it, else 0 (the engine then
      * uses `now`). */
     uint64_t (*send)(struct ps_tr *t, int ttl, int attempt, uint64_t now);
-    /* Publish one hop. */
-    void (*publish_hop)(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop);
+    /* Publish one hop. correction = 1: this TTL was published before as
+     * silent and a late reply has now arrived (publish "correction":true). */
+    void (*publish_hop)(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop, int correction);
     /* The trace ended. reason: reached | unreachable | dead_gap | max_hops */
     void (*publish_complete)(struct ps_tr *t, int reached, int hop_count, const char *reason);
 };
@@ -79,6 +84,7 @@ struct ps_tr {
     int      silent_run;            /* silent hops since the last reply (from the start) */
     int      reached;
     int      done;                  /* traceroute.complete published */
+    uint64_t linger_until;          /* when done: late replies accepted until then */
     struct ps_tr_hop hops[PS_TR_MAX_TTL + 1];   /* index = TTL */
 };
 
@@ -104,5 +110,8 @@ int  ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
 
 /* Drive timeouts and scheduled sends. */
 void ps_tr_tick(struct ps_tr *t, uint64_t now);
+
+/* 1 while the trace is running or still accepting late replies. */
+int  ps_tr_alive(const struct ps_tr *t, uint64_t now);
 
 #endif /* PS_TRACE_ENGINE_H */

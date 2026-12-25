@@ -607,6 +607,101 @@ static void test_retry_bounded_by_dead_gap(void)
     tr_shutdown(&ctx);
 }
 
+/* ------------------------------------------------------------------ */
+/* Late replies (review Goal 2 item 3)                                  */
+/* ------------------------------------------------------------------ */
+
+static uint32_t make_echo_v4(uint8_t *pkt, const char *from, uint16_t id, uint16_t seq)
+{
+    memset(pkt, 0, 28);
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a; inet_pton(AF_INET, from, &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = ICMP_TYPE_ECHO_REPLY;
+    uint16_t idn = htons(id), sn = htons(seq);
+    memcpy(pkt + 24, &idn, 2); memcpy(pkt + 26, &sn, 2);
+    return 28;
+}
+
+/* A reply that arrives after its TTL was published as silent produces a
+ * second traceroute.hop for that TTL, marked "correction":true. */
+static void test_late_reply_correction(void)
+{
+    printf("test_late_reply_correction:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("L", "192.0.2.62", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    struct trace_job *j = job_by_id(st, "L");
+    uint16_t id = j->probe_id;
+    uint8_t pkt[64];
+    for (int t = 1; t <= 4; t++) {
+        if (t == 3) continue;
+        uint32_t n = make_te_v4(pkt, "10.0.2.1", "192.0.2.62", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
+        tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    }
+    advance(&ctx, 800 + 800 + 1500 + 50);
+    CHECK(count_pub("traceroute.hop", NULL) == 4, "late: window published");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 1, "late: TTL 3 published silent");
+    CHECK(count_pub("traceroute.hop", "correction") == 0, "late: normal frames carry no correction key");
+
+    /* The first attempt's reply finally arrives, 2.5 s after it was sent. */
+    uint64_t sent0 = j->tr.hops[3].sent_usec[0];
+    uint32_t n = make_te_v4(pkt, "10.0.2.3", "192.0.2.62", ICMP_TYPE_TIME_EXCEEDED, 0, id, 3);
+    tr_on_response(&ctx, pkt, n, sent0 + 2500000, st->sock4);
+    CHECK(count_pub("traceroute.hop", NULL) == 5, "late: a corrected hop frame is published");
+    CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "late: frame marked correction");
+    CHECK(count_pub("traceroute.hop",
+                    "\"hop_number\":3,\"address\":\"10.0.2.3\",\"hostname\":\"10.0.2.3\",\"rtts\":[2500.000],\"is_filtered\":false") == 1,
+          "late: corrected TTL 3 carries responder and RTT of attempt 0");
+
+    /* A duplicate does not produce another correction. */
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "late: duplicate ignored");
+    tr_shutdown(&ctx);
+}
+
+/* Corrections are still accepted for a short while after the trace ended,
+ * then the slot is freed. Replies for TTLs that were never published (past
+ * the destination) are ignored. */
+static void test_late_reply_after_complete(void)
+{
+    printf("test_late_reply_after_complete:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("M", "192.0.2.63", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    uint16_t id = job_by_id(st, "M")->probe_id;
+    uint8_t pkt[64];
+    /* TTL 2 answers from the destination; TTL 1 stays silent through its retries. */
+    uint32_t n = make_echo_v4(pkt, "192.0.2.63", id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 800 + 800 + 1500 + 50);
+    CHECK(job_by_id(st, "M") == NULL, "after: trace completed");
+    CHECK(count_pub("traceroute.complete", "\"hop_count\":2") == 1, "after: reached at TTL 2");
+
+    n = make_echo_v4(pkt, "192.0.2.63", id, 3);    /* TTL 3 was never published */
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3") == 0, "after: unpublished TTL ignored");
+
+    n = make_te_v4(pkt, "10.0.3.1", "192.0.2.63", ICMP_TYPE_TIME_EXCEEDED, 0, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "after: correction accepted after complete");
+
+    /* After the grace period the job is gone and replies are ignored. */
+    advance(&ctx, 3100);
+    n = make_te_v4(pkt, "10.0.3.9", "192.0.2.63", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)((1 << 8) | 1));
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "after: no correction after the grace period");
+    int slots_in_use = 0;
+    for (int i = 0; i < ICMP_TR_MAX_JOBS; i++) if (st->jobs[i].job_id[0]) slots_in_use++;
+    CHECK(slots_in_use == 0, "after: slot freed after the grace period");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -621,6 +716,8 @@ int main(void)
     test_ipv6_hop_address();
     test_retry_silent_ttls_only();
     test_retry_bounded_by_dead_gap();
+    test_late_reply_correction();
+    test_late_reply_after_complete();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

@@ -84,7 +84,9 @@ struct dublin_flow {
 };
 
 struct dublin_trace_job {
-    int      active;
+    int      active;            /* trace running */
+    int      lingering;         /* finished; slot kept for late replies until linger_until */
+    uint64_t linger_until;
     int      job_index;
     char     job_id[64];
     char     destination[256];
@@ -342,7 +344,8 @@ static void dublin_publish_hop(ps_module_ctx_t *ctx,
                                 const char *hostname,
                                 double rtt_ms,
                                 int replied,
-                                int is_filtered)
+                                int is_filtered,
+                                int correction)
 {
     char buf[1024];
     struct ps_json j;
@@ -367,6 +370,9 @@ static void dublin_publish_hop(ps_module_ctx_t *ctx,
     ps_json_key_int   (&j, "flow_count",     job->flow_count);
     ps_json_key_int   (&j, "flow_src_port",  job->flows[flow_id].src_port);
     ps_json_key_string(&j, "method",         "dublin");
+    /* Late reply for a (flow, TTL) already published silent: consumer
+     * replaces its hop for (job_id, flow_id, hop_number). */
+    if (correction) ps_json_key_bool(&j, "correction", 1);
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -559,13 +565,47 @@ static void dublin_publish_complete(ps_module_ctx_t *ctx,
 /* Job management                                                       */
 /* ------------------------------------------------------------------ */
 
+/* A free slot, else the lingering slot closest to expiry, else NULL. */
 static struct dublin_trace_job *find_free_dublin_job(struct dublin_state *st)
 {
+    struct dublin_trace_job *linger = NULL;
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
-        if (!st->jobs[i].active)
-            return &st->jobs[i];
+        struct dublin_trace_job *j = &st->jobs[i];
+        if (!j->active && !j->lingering) return j;
+        if (j->lingering && (!linger || j->linger_until < linger->linger_until)) linger = j;
     }
-    return NULL;
+    return linger;
+}
+
+/* The trace ended: keep the slot a little longer for late replies. */
+static void dublin_finish(struct dublin_trace_job *job)
+{
+    job->active       = 0;
+    job->lingering    = 1;
+    job->linger_until = ps_tr_now() + PS_TR_LINGER_USEC;
+}
+
+/* A reply for (flow, ttl) that is not the probe in flight. If that hop was
+ * published silent, record it and publish a correction. Returns 1 if used. */
+static int dublin_late_reply(ps_module_ctx_t *ctx, struct dublin_trace_job *tj,
+                             int flow, int ttl, int attempt, const char *addr,
+                             uint64_t rx)
+{
+    if (ttl < 1 || ttl > DUBLIN_MAX_HOPS || ttl > tj->flows[flow].hop_count) return 0;
+    char *rec = tj->flows[flow].hop_ips[ttl - 1];
+    if (strcmp(rec, "timeout") != 0) return 0;          /* answered, or never published */
+    if (attempt < 0 || attempt >= PS_TR_MAX_ATTEMPTS) attempt = 0;
+    uint64_t sent = tj->flows[flow].sent_usec[ttl][attempt];
+    if (!sent) return 0;                                /* that attempt was never sent */
+    strncpy(rec, addr, 45);
+    rec[45] = '\0';
+    char hostname[NI_MAXHOST] = {0};
+    dublin_resolve_hostname(addr, hostname, sizeof(hostname));
+    double rtt = rx > sent ? (double)(rx - sent) / 1000.0 : 0.0;
+    dublin_publish_hop(ctx, tj, ttl, flow, addr, hostname, rtt, 1, 0, 1);
+    ps_info("dublin_traceroute: job '%s' late reply flow %d hop %d from %s: correction published",
+            tj->job_id, flow, ttl, addr);
+    return 1;
 }
 
 /*
@@ -651,7 +691,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
     /* Publish hop */
     dublin_publish_hop(ctx, job, hop, flow,
                        hop_addr, hostname,
-                       job->probe_rtt_ms, replied, is_filtered);
+                       job->probe_rtt_ms, replied, is_filtered, 0);
 
     /* Check if all flows done at this hop, or job complete. A flow is done
      * once it reached the destination or hit an ICMP unreachable. */
@@ -697,7 +737,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             ps_info("dublin_traceroute: job '%s' complete at hop %d (%d unique paths)",
                     job->job_id, hop, job->flow_count);
             dublin_publish_complete(ctx, job);
-            memset(job, 0, sizeof(*job));
+            dublin_finish(job);
             return;
         }
     } else {
@@ -706,7 +746,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             /* All flows reached destination — wrap up */
             ps_info("dublin_traceroute: job '%s' all flows reached destination", job->job_id);
             dublin_publish_complete(ctx, job);
-            memset(job, 0, sizeof(*job));
+            dublin_finish(job);
             return;
         }
     }
@@ -848,23 +888,35 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (pr.dst_port != DUBLIN_BASE_DST_PORT) return;
 
-    /* Find the job: (src_port of its current flow, quoted destination,
-     * quoted IP ID == this job's id for the TTL in flight). */
+    const uint64_t now = ps_tr_now();
+    const uint64_t rx  = ts_usec ? ts_usec : now;
+
+    /* Find the job: (src_port of one of its flows, quoted destination,
+     * quoted IP ID == this job's id for some TTL). The probe in flight is
+     * handled by the walk; any other (flow, TTL) is a late reply. */
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
-        if (!tj->active) continue;
+        if (!tj->active && !tj->lingering) continue;
+        if (tj->lingering && now >= tj->linger_until) { memset(tj, 0, sizeof(*tj)); continue; }
         if (tj->af != AF_INET) continue;
-        if (tj->probe_replied) continue;  /* already handled */
-        if (tj->cur_flow >= tj->flow_count) continue;
-
-        /* Match src_port against current flow */
-        if (pr.src_port != tj->flows[tj->cur_flow].src_port) continue;
         if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
-        if (pr.inner_ip_id != dublin_ip_id(tj->job_index, tj->cur_hop)) continue;
+        if ((pr.inner_ip_id >> 8) != (tj->job_index & 0x7F)) continue;
+        const int ttl = pr.inner_ip_id & 0xFF;
+
+        int flow = -1;
+        for (int f = 0; f < tj->flow_count; f++)
+            if (tj->flows[f].src_port == pr.src_port) { flow = f; break; }
+        if (flow < 0) continue;
+
+        const int in_flight = tj->active && !tj->probe_replied &&
+                              flow == tj->cur_flow && ttl == tj->cur_hop &&
+                              tj->cur_flow < tj->flow_count;
+        if (!in_flight) {
+            if (dublin_late_reply(ctx, tj, flow, ttl, pr.attempt, pr.src_addr, rx)) break;
+            continue;
+        }
 
         if (pr.attempt > tj->probe_attempt) continue;   /* not sent yet: not ours */
-        const uint64_t now = ps_tr_now();
-        const uint64_t rx  = ts_usec ? ts_usec : now;
         uint64_t sent = tj->probe_sent_usec;
         if (pr.attempt >= 0 && tj->cur_hop <= DUBLIN_MAX_HOPS &&
             tj->flows[tj->cur_flow].sent_usec[tj->cur_hop][pr.attempt])
@@ -898,6 +950,7 @@ static void dublin_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
 
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
+        if (tj->lingering && now_usec >= tj->linger_until) { memset(tj, 0, sizeof(*tj)); continue; }
         if (!tj->active) continue;
         if (tj->probe_replied) continue;
         if (tj->probe_sent_usec == 0) continue;
