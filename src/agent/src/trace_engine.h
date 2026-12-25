@@ -16,6 +16,8 @@
  *     PS_TR_MAX_ATTEMPTS in total, each attempt waiting longer), as long as
  *     fewer than PS_TR_RETRY_MAX_SILENT consecutive hops have already gone
  *     silent. A dead tail therefore costs one timeout per window, as before.
+ *     Silent TTLs in front of a terminal reply are always retried, so the
+ *     destination is not reported too far away.
  *   - Hops are published in TTL order once their window is final.
  *   - A reply for a TTL that was already published as silent (a late reply)
  *     is published again as a correction, also for PS_TR_LINGER_USEC after

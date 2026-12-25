@@ -171,8 +171,12 @@ static void resolve(struct ps_tr *t, uint64_t now)
     }
 
     /* Retry the silent TTLs before the first terminal reply, unless the path
-     * has already gone dark for a while (bounded cost on a dead tail). */
-    if (t->silent_run < PS_TR_RETRY_MAX_SILENT) {
+     * has already gone dark for a while (bounded cost on a dead tail). A
+     * terminal reply behind silent TTLs is always worth re-probing them:
+     * the destination may be closer than the TTL that answered (several
+     * TTLs of a window reach it, and only a later one may have replied). */
+    const int terminal_seen = end < last || is_terminal(&t->hops[end]);
+    if (t->silent_run < PS_TR_RETRY_MAX_SILENT || terminal_seen) {
         int scheduled = 0;
         for (int ttl = t->cur_hop; ttl <= end; ttl++) {
             struct ps_tr_hop *h = &t->hops[ttl];

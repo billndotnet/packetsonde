@@ -791,6 +791,46 @@ static void test_rtt_uses_transport_timestamps(void)
     tr_shutdown(&ctx);
 }
 
+/* ------------------------------------------------------------------ */
+/* Destination hop count (review Goal 2 item 5)                         */
+/* ------------------------------------------------------------------ */
+
+/* When the destination answers a later TTL of a window while earlier TTLs
+ * are silent, those earlier TTLs are re-probed even on a path that has gone
+ * dark (where ordinary retries are off), so the destination is not reported
+ * 1-3 hops too far. */
+static void test_terminal_behind_silent_reprobed(void)
+{
+    printf("test_terminal_behind_silent_reprobed:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("D", "192.0.2.66", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 100);
+    uint16_t id = job_by_id(st, "D")->probe_id;
+    uint8_t pkt[64];
+    for (int t = 1; t <= 4; t++) {
+        uint32_t n = make_te_v4(pkt, "10.0.5.1", "192.0.2.66", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
+        tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    }
+    advance(&ctx, 3500);                          /* 5..8 dark, retried (with stagger) */
+    advance(&ctx, 1000);                          /* 9..12 dark, not retried */
+    CHECK(sent_for_ttl(9) == 1 && count_pub("traceroute.hop", NULL) == 12, "dest: path went dark (retries off)");
+
+    advance(&ctx, 100);                           /* window 13..16 out */
+    uint32_t n = make_echo_v4(pkt, "192.0.2.66", id, 14);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 850);
+    CHECK(sent_for_ttl(13) == 2, "dest: silent TTL 13 before the destination re-probed");
+    CHECK(sent_for_ttl(15) == 1 && sent_for_ttl(16) == 1, "dest: TTLs after the destination not re-probed");
+    n = make_echo_v4(pkt, "192.0.2.66", id, (uint16_t)((1 << 8) | 13));
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.complete", "\"hop_count\":13") == 1, "dest: destination reported at TTL 13, not 14");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":14") == 0, "dest: no hop published past the destination");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -810,6 +850,7 @@ int main(void)
     test_window_staggered();
     test_pacing_across_jobs();
     test_rtt_uses_transport_timestamps();
+    test_terminal_behind_silent_reprobed();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
