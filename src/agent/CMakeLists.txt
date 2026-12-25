@@ -213,6 +213,12 @@ target_link_libraries(test_dublin_traceroute PRIVATE packetsonde_lib pthread)
 target_compile_definitions(test_dublin_traceroute PRIVATE PS_DUBLIN_TRACEROUTE_TESTING=1)
 add_test(NAME test_dublin_traceroute COMMAND test_dublin_traceroute)
 
+add_executable(test_traceroute_dispatch tests/test_traceroute_dispatch.c)
+target_include_directories(test_traceroute_dispatch PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(test_traceroute_dispatch PRIVATE packetsonde_lib)
+add_test(NAME test_traceroute_dispatch COMMAND test_traceroute_dispatch)
+
 # Non-blocking reverse DNS cache for traceroute hops (review H4)
 add_executable(test_rdns tests/test_rdns.c src/rdns.c)
 target_include_directories(test_rdns PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

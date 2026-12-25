@@ -29,6 +29,7 @@
 #include "rdns.h"
 #include "log.h"
 #include "traceroute_fail.h"
+#include "traceroute_policy.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -37,9 +38,8 @@
 
 #define UDP_TR_MAX_JOBS      64
 #define UDP_TR_PROBES        3
-#define UDP_TR_TIMEOUT_USEC  (3 * 1000000ULL)   /* 3 seconds */
-#define UDP_TR_MAX_DEAD_GAP  12   /* stop once N consecutive hops go dark after the path replied
-                                    * (same threshold as icmp/paris and dublin) */
+#define UDP_TR_TIMEOUT_USEC  PS_TR_SEQ_HOP_TIMEOUT_USEC   /* shared per-hop wait */
+#define UDP_TR_MAX_DEAD_GAP  PS_TR_MAX_DEAD_GAP
 #define UDP_TR_SRC_PORT      0x5053              /* "PS": base source port; job slot i uses
                                                   * UDP_TR_SRC_PORT + i so replies identify
                                                   * the job (review H7) */

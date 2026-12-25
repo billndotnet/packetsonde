@@ -765,6 +765,32 @@ static void test_tcp_failed_start_causes(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* Sequential methods (tcp, udp) wait one shared per-hop timeout of 1.5 s. */
+static void test_tcp_hop_timeout(void)
+{
+    printf("test_tcp_hop_timeout:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = t_create_raw; ctx.send_raw = t_send_raw; ctx.publish = t_publish;
+    g_tpub_n = g_thandle = 0;
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "TO");
+    snprintf(r.destination, sizeof(r.destination), "127.0.0.2");
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = 443;
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = &st->jobs[0];
+    uint64_t sent = 0;
+    for (int k = 0; k < TCP_TR_PROBES; k++) if (j->probes[k].sent_usec > sent) sent = j->probes[k].sent_usec;
+    CHECK(TCP_TR_TIMEOUT_USEC == 1500000ULL, "tcp: per-hop timeout is 1.5 s");
+    tcp_tr_tick(&ctx, sent + 1400000ULL);
+    CHECK(st->jobs[0].cur_hop == 1, "tcp: 1.4 s after the probes the hop is still waiting");
+    tcp_tr_tick(&ctx, sent + 1600000ULL);
+    CHECK(st->jobs[0].cur_hop == 2, "tcp: 1.6 s after the probes the hop times out");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -781,6 +807,7 @@ int main(void)
     test_synack_validation();
     test_tcp_unreachable_ends_trace();
     test_tcp_dead_gap_stops_trace();
+    test_tcp_hop_timeout();
     test_strip_link_header();
     test_iface_for_src4();
 #ifdef PS_TCP_RX_VIA_PCAP

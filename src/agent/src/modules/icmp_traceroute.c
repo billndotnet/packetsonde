@@ -32,6 +32,7 @@
 #include "rdns.h"
 #include "log.h"
 #include "traceroute_fail.h"
+#include "traceroute_policy.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -44,11 +45,7 @@
                                                   * one 800ms wait covers a chunk of hops instead of one each,
                                                   * so a long dead tail costs ~ceil(gap/WINDOW) waits, not gap. */
 #define ICMP_TR_TIMEOUT_USEC  (800 * 1000ULL)    /* per-hop wait: 800ms (was 3s -> dominated wall time) */
-#define ICMP_TR_MAX_DEAD_GAP  12                 /* stop once N consecutive hops go dark after the path replied.
-                                                  * 12 (not 4): normal internet paths have interior gaps of
-                                                  * 4-8 silent hops (MPLS/firewalls that forward but send no
-                                                  * time-exceeded); a small threshold falsely cut reachable
-                                                  * targets short. 12 only trips on a genuine long dead tail. */
+#define ICMP_TR_MAX_DEAD_GAP  PS_TR_MAX_DEAD_GAP
 #define ICMP_TR_PROBE_ID      0x5053              /* "PS" */
 #define ICMP_TR_DEFAULT_HOPS  30
 

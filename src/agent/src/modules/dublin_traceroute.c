@@ -37,6 +37,7 @@
 #include "rdns.h"
 #include "log.h"
 #include "traceroute_fail.h"
+#include "traceroute_policy.h"
 #include "platform/platform.h"
 
 /* ------------------------------------------------------------------ */
@@ -47,10 +48,7 @@
 #define DUBLIN_MAX_FLOWS       32
 #define DUBLIN_DEFAULT_FLOWS   6
 #define DUBLIN_TIMEOUT_USEC    (800 * 1000ULL)   /* per-probe wait: 800ms (was 3s -> dominated wall time) */
-#define DUBLIN_MAX_DEAD_GAP    12                /* stop once N consecutive hops go dark after the path replied.
-                                                  * 12 (not 4): interior gaps of 4-8 silent hops are normal on
-                                                  * internet paths; a small threshold falsely cut reachable
-                                                  * targets short. Only trip on a genuine long dead tail. */
+#define DUBLIN_MAX_DEAD_GAP    PS_TR_MAX_DEAD_GAP
 #define DUBLIN_BASE_SRC_PORT   33000
 #define DUBLIN_PORT_STRIDE     1024
 #define DUBLIN_BASE_DST_PORT   33434             /* FIXED for every probe of every flow: the
