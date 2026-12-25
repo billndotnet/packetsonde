@@ -71,6 +71,14 @@ int ps_priv_client_send_raw(struct ps_priv_client *pc,
  * Non-blocking receive: poll with 0ms timeout, read one message.
  * Returns bytes read (>0), 0 if nothing available, -1 on error.
  */
+/* Same, and *sent_wall_usec gets the worker's wall-clock time right after
+ * sendto() (0 if the worker did not report one). */
+int ps_priv_client_send_raw_ts(struct ps_priv_client *pc,
+                               uint16_t handle_id, uint8_t ttl,
+                               const struct sockaddr *dest, socklen_t dest_len,
+                               const uint8_t *pkt, uint32_t pkt_len,
+                               uint64_t *sent_wall_usec);
+
 int ps_priv_client_recv(struct ps_priv_client *pc,
                          struct ps_priv_msg *hdr,
                          uint8_t *payload_buf, size_t bufsz);

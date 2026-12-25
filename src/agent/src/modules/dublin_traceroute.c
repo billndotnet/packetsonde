@@ -651,12 +651,13 @@ static void dublin_send_probe(ps_module_ctx_t *ctx, struct dublin_state *st,
         return;
     }
 
-    ctx->send_raw(ctx, st->send_sock4, (uint8_t)hop,
-                  (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+    uint64_t tx = 0;   /* transport send time (RTT), when the worker reports it */
+    ps_ctx_send_raw_ts(ctx, st->send_sock4, (uint8_t)hop,
+                       (const struct sockaddr *)&job->dest_sa, buf, pkt_len, &tx);
 
-    job->probe_sent_usec = now;
+    job->probe_sent_usec = now;   /* timeouts run on the module clock */
     if (hop >= 1 && hop <= DUBLIN_MAX_HOPS && job->probe_attempt < PS_TR_MAX_ATTEMPTS)
-        job->flows[flow].sent_usec[hop][job->probe_attempt] = now;
+        job->flows[flow].sent_usec[hop][job->probe_attempt] = tx ? tx : now;
     job->probe_replied   = 0;
     job->probe_rtt_ms    = 0.0;
     job->reply_addr[0]   = '\0';

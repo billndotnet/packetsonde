@@ -610,6 +610,7 @@ static struct trace_job *find_free_job(struct icmp_tr_state *st)
 static uint64_t icmp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now)
 {
     (void)now;
+    uint64_t sent = 0;   /* transport send time, when the worker reports it */
     struct trace_job *job = (struct trace_job *)t->owner;
     ps_module_ctx_t *ctx = job->ctx;
     struct icmp_tr_state *st = (struct icmp_tr_state *)ctx->userdata;
@@ -626,8 +627,8 @@ static uint64_t icmp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now
                                          job->probe_id, seq);
         }
         if (pkt_len == 0) { ps_warn("icmp_traceroute: failed to build ICMPv4 probe"); return 0; }
-        ctx->send_raw(ctx, st->sock4, (uint8_t)ttl,
-                      (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+        ps_ctx_send_raw_ts(ctx, st->sock4, (uint8_t)ttl,
+                           (const struct sockaddr *)&job->dest_sa, buf, pkt_len, &sent);
     } else {
         if (job->paris) {
             pkt_len = build_icmpv6_probe_paris(buf, sizeof(buf),
@@ -639,11 +640,11 @@ static uint64_t icmp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now
                                           job->probe_id, seq);
         }
         if (pkt_len == 0) { ps_warn("icmp_traceroute: failed to build ICMPv6 probe"); return 0; }
-        ctx->send_raw(ctx, st->sock6, (uint8_t)ttl,
-                      (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+        ps_ctx_send_raw_ts(ctx, st->sock6, (uint8_t)ttl,
+                           (const struct sockaddr *)&job->dest_sa, buf, pkt_len, &sent);
     }
     ps_debug("icmp_traceroute: sent ttl=%d attempt=%d for job '%s'", ttl, attempt, job->job_id);
-    return 0;
+    return sent;
 }
 
 /* Engine op: publish one hop. */

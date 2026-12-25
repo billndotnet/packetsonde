@@ -735,6 +735,50 @@ static void test_raw_responses_survive_command_wait(void)
     close(sv[1]);
 }
 
+/* Goal 2 item 7: the SEND_RAW acknowledgement carries the worker's send
+ * time (wall clock, usec) and the client returns it. */
+static void *ack_worker_main(void *arg)
+{
+    int fd = *(int *)arg;
+    struct ps_priv_msg cmd;
+    size_t got = 0;
+    while (got < sizeof(cmd)) {
+        ssize_t r = read(fd, (uint8_t *)&cmd + got, sizeof(cmd) - got);
+        if (r <= 0) return NULL;
+        got += (size_t)r;
+    }
+    static uint8_t drain[PS_MAX_MSG_PAYLOAD];
+    size_t left = cmd.payload_len;
+    while (left > 0) { ssize_t r = read(fd, drain, left); if (r <= 0) return NULL; left -= (size_t)r; }
+    uint64_t tx = 1700000000654321ULL;
+    uint8_t buf[64];
+    size_t n = ps_priv_encode_response(buf, sizeof(buf), PS_OP_SEND_RAW, PS_STATUS_OK,
+                                       cmd.handle_id, (const uint8_t *)&tx, 8);
+    if (write(fd, buf, n) < 0) return NULL;
+    return NULL;
+}
+
+static void test_send_raw_returns_send_time(void)
+{
+    printf("test: SEND_RAW acknowledgement returns the send time\n");
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); exit(2); }
+    pthread_t th;
+    pthread_create(&th, NULL, ack_worker_main, &sv[1]);
+    ps_priv_client_init(&g_pc, sv[0]);
+    struct sockaddr_in d;
+    memset(&d, 0, sizeof(d));
+    d.sin_family = AF_INET;
+    uint8_t pkt[8] = { 8, 0 };
+    uint64_t tx = 0;
+    int rc = ps_priv_client_send_raw_ts(&g_pc, 3, 5, (struct sockaddr *)&d, sizeof(d), pkt, sizeof(pkt), &tx);
+    pthread_join(th, NULL);
+    CHECK(rc == 0, "send_raw_ts failed (%d)", rc);
+    CHECK(tx == 1700000000654321ULL, "send time not returned (%llu)", (unsigned long long)tx);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -747,6 +791,7 @@ int main(void)
     test_reader_stall_keeps_stream();
     test_priority_frames_survive_backpressure();
     test_raw_responses_survive_command_wait();
+    test_send_raw_returns_send_time();
     if (g_failures) {
         printf("FAILED: %d check(s)\n", g_failures);
         return 1;

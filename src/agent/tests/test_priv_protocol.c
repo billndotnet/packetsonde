@@ -155,6 +155,36 @@ static void test_dport_filter_program(void)
     printf("  PASS: destination-port BPF filter accepts only the range\n");
 }
 
+/* Goal 2 item 7: RAW_RESPONSE carries the kernel receive time (wall clock,
+ * usec) ahead of the packet, like PACKET_DATA. */
+static void test_raw_response_timestamp_roundtrip(void)
+{
+    uint8_t buf[256];
+    uint8_t pkt[] = { 0x45, 0, 0, 28, 1, 2, 3, 4 };
+    size_t len = ps_priv_encode_raw_response(buf, sizeof(buf), 7, 1700000000123456ULL, pkt, sizeof(pkt));
+    assert(len == sizeof(struct ps_priv_msg) + 8 + sizeof(pkt));
+    struct ps_priv_msg hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    assert(hdr.opcode == PS_OP_RAW_RESPONSE && hdr.handle_id == 7 && hdr.payload_len == 8 + sizeof(pkt));
+    uint64_t ts;
+    memcpy(&ts, buf + sizeof(hdr), 8);
+    assert(ts == 1700000000123456ULL);
+    assert(memcmp(buf + sizeof(hdr) + 8, pkt, sizeof(pkt)) == 0);
+    printf("  PASS: RAW_RESPONSE timestamp round trip\n");
+}
+
+/* Wall-clock stamps from the worker map onto the agent's monotonic clock by
+ * their age. */
+static void test_wall_to_mono(void)
+{
+    const uint64_t real_now = 1700000000000000ULL, mono_now = 5000000000ULL;
+    assert(ps_priv_wall_to_mono(real_now - 1500, real_now, mono_now) == mono_now - 1500);
+    assert(ps_priv_wall_to_mono(0, real_now, mono_now) == 0);                    /* unknown */
+    assert(ps_priv_wall_to_mono(real_now + 50, real_now, mono_now) == mono_now);  /* future: clamp */
+    assert(ps_priv_wall_to_mono(real_now - 60000000ULL, real_now, mono_now) == 0); /* implausibly old */
+    printf("  PASS: wall-clock stamp to monotonic\n");
+}
+
 int main(void)
 {
     printf("test_priv_protocol:\n");
@@ -164,6 +194,8 @@ int main(void)
     test_encode_create_raw_socket_v6();
     test_create_raw_socket_ex_roundtrip();
     test_dport_filter_program();
+    test_raw_response_timestamp_roundtrip();
+    test_wall_to_mono();
 
     /* activity async frame encode round-trip */
     {

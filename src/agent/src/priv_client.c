@@ -44,10 +44,26 @@ static int read_all(int fd, uint8_t *buf, size_t n)
  * Async messages (PACKET_DATA, RAW_RESPONSE) that arrive before the
  * command response are buffered in pc->async_queue for later processing.
  * Returns 0 on success, -1 on error. Writes response header to *resp. */
+static int send_and_recv_payload(struct ps_priv_client *pc,
+                                 const uint8_t *msg, size_t msg_len,
+                                 struct ps_priv_msg *resp,
+                                 uint8_t *resp_buf, size_t resp_cap, uint32_t *resp_len);
+
 static int send_and_recv(struct ps_priv_client *pc,
                          const uint8_t *msg, size_t msg_len,
                          struct ps_priv_msg *resp)
 {
+    return send_and_recv_payload(pc, msg, msg_len, resp, NULL, 0, NULL);
+}
+
+/* As send_and_recv; up to resp_cap bytes of the response payload are copied
+ * to resp_buf (the rest is discarded) and *resp_len gets the copied length. */
+static int send_and_recv_payload(struct ps_priv_client *pc,
+                                 const uint8_t *msg, size_t msg_len,
+                                 struct ps_priv_msg *resp,
+                                 uint8_t *resp_buf, size_t resp_cap, uint32_t *resp_len)
+{
+    if (resp_len) *resp_len = 0;
     /* A broken stream has lost frame alignment (or its peer): never write a
      * command into it or wait for a reply that cannot be framed. */
     if (pc->broken) return -1;
@@ -118,10 +134,16 @@ static int send_and_recv(struct ps_priv_client *pc,
         }
 
         /* This is the command response we were waiting for */
-        /* Consume any payload attached to the response (usually 0) */
-        if (hdr.payload_len > 0) {
+        uint32_t remaining = hdr.payload_len;
+        if (remaining > 0 && resp_buf && resp_cap > 0) {
+            uint32_t take = remaining < resp_cap ? remaining : (uint32_t)resp_cap;
+            if (read_all(pc->fd, resp_buf, take) < 0) { pc->broken = 1; return -1; }
+            if (resp_len) *resp_len = take;
+            remaining -= take;
+        }
+        /* Consume the rest of any payload attached to the response */
+        if (remaining > 0) {
             uint8_t discard[256];
-            uint32_t remaining = hdr.payload_len;
             while (remaining > 0) {
                 uint32_t chunk = remaining > sizeof(discard) ? sizeof(discard) : remaining;
                 if (read_all(pc->fd, discard, chunk) < 0) { pc->broken = 1; return -1; }
@@ -274,6 +296,32 @@ int ps_priv_client_send_raw(struct ps_priv_client *pc,
         return -1;
     }
 
+    return 0;
+}
+
+int ps_priv_client_send_raw_ts(struct ps_priv_client *pc,
+                               uint16_t handle_id, uint8_t ttl,
+                               const struct sockaddr *dest, socklen_t dest_len,
+                               const uint8_t *pkt, uint32_t pkt_len,
+                               uint64_t *sent_wall_usec)
+{
+    if (sent_wall_usec) *sent_wall_usec = 0;
+    uint8_t buf[PS_MAX_MSG_PAYLOAD + sizeof(struct ps_priv_msg)];
+    size_t n = ps_priv_encode_send_raw(buf, sizeof(buf), handle_id, ttl,
+                                        dest, dest_len, pkt, pkt_len);
+    if (n == 0) {
+        ps_error("priv_client: send_raw encode overflow");
+        return -1;
+    }
+    struct ps_priv_msg resp;
+    uint8_t ack[PS_SEND_RAW_ACK_LEN];
+    uint32_t ack_len = 0;
+    if (send_and_recv_payload(pc, buf, n, &resp, ack, sizeof(ack), &ack_len) < 0) return -1;
+    if (resp.status != PS_STATUS_OK) {
+        ps_error("priv_client: send_raw failed with status %d", resp.status);
+        return -1;
+    }
+    if (ack_len == PS_SEND_RAW_ACK_LEN && sent_wall_usec) memcpy(sent_wall_usec, ack, 8);
     return 0;
 }
 

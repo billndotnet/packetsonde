@@ -6,6 +6,8 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 #include <netinet/icmp6.h>
 #include <net/if.h>
@@ -383,6 +385,54 @@ static void apply_receive_filters(int fd, int domain, int proto,
 #endif
 }
 
+/* ---- receive timestamps ---------------------------------------------- */
+
+static uint64_t wall_now_usec(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+/* Ask the kernel to stamp each received packet (wall clock): SO_TIMESTAMPNS
+ * on Linux, SO_TIMESTAMP elsewhere (macOS, BSD). Best-effort: without it the
+ * worker stamps the packet when it reads it. */
+static void enable_rx_timestamps(int fd)
+{
+    int one = 1;
+#if defined(SO_TIMESTAMPNS)
+    if (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one)) == 0) return;
+#endif
+#if defined(SO_TIMESTAMP)
+    if (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one)) == 0) return;
+#endif
+    (void)one;
+    ps_warn("priv_worker: no kernel receive timestamps on fd %d: %s", fd, strerror(errno));
+}
+
+/* The kernel receive stamp from a recvmsg() control buffer, or 0. */
+static uint64_t rx_stamp_from_cmsg(struct msghdr *msg)
+{
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET) continue;
+#if defined(SCM_TIMESTAMPNS)
+        if (c->cmsg_type == SCM_TIMESTAMPNS) {
+            struct timespec ts;
+            memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+            return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+        }
+#endif
+#if defined(SCM_TIMESTAMP)
+        if (c->cmsg_type == SCM_TIMESTAMP) {
+            struct timeval tv;
+            memcpy(&tv, CMSG_DATA(c), sizeof(tv));
+            return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+        }
+#endif
+    }
+    return 0;
+}
+
 static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_len)
 {
     struct ps_raw_socket_req req;
@@ -478,6 +528,7 @@ static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_le
     }
 
     apply_receive_filters(fd, domain, proto, &req);
+    if (!(req.flags & PS_RAW_F_SEND_ONLY)) enable_rx_timestamps(fd);
 
     g_raw[slot].fd        = fd;
     g_raw[slot].active    = 1;
@@ -562,13 +613,16 @@ static void handle_send_raw(uint16_t handle_id,
     }
 
     ssize_t sent = sendto(fd, pkt, pkt_len, 0, dest, (socklen_t)dest_len);
+    /* Send time for the RTT, taken right after the packet left (the agent
+     * stamping before the pipe round trip added its latency to every RTT). */
+    uint64_t tx = wall_now_usec();
     if (sent < 0) {
         ps_error("priv_worker: sendto failed: %s", strerror(errno));
         send_response(PS_OP_SEND_RAW, PS_STATUS_SEND_FAILED, handle_id, NULL, 0);
         return;
     }
 
-    send_response(PS_OP_SEND_RAW, PS_STATUS_OK, handle_id, NULL, 0);
+    send_response(PS_OP_SEND_RAW, PS_STATUS_OK, handle_id, (const uint8_t *)&tx, PS_SEND_RAW_ACK_LEN);
 }
 
 /* ------------------------------------------------------------------ */
@@ -730,32 +784,37 @@ static int run_loop(void)
             if (!g_raw[i].active) continue;     /* closed by a command above */
 
             for (int burst = 0; burst < 32; burst++) {
+                /* recv_buf leaves room for the v6 synthetic header in front. */
                 uint8_t recv_buf[65536];
-                ssize_t n;
+                uint8_t *data = recv_buf + PS_PRIV_V6_SYNTH_HDR_LEN;
+                struct sockaddr_in6 from;
+                memset(&from, 0, sizeof(from));
+                union { struct cmsghdr align; uint8_t buf[256]; } ctl;
+                struct iovec iov = { data, sizeof(recv_buf) - PS_PRIV_V6_SYNTH_HDR_LEN };
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_name       = &from;
+                msg.msg_namelen    = sizeof(from);
+                msg.msg_iov        = &iov;
+                msg.msg_iovlen     = 1;
+                msg.msg_control    = ctl.buf;
+                msg.msg_controllen = sizeof(ctl.buf);
+                ssize_t n = recvmsg(g_raw[i].fd, &msg, MSG_DONTWAIT);
+                if (n <= 0) break;   /* drained (EAGAIN) or error */
+                uint64_t rx = rx_stamp_from_cmsg(&msg);
+                if (rx == 0) rx = wall_now_usec();
+                const uint8_t *out = data;
                 if (g_raw[i].af == AF_INET6) {
                     /* No IPv6 header is delivered on v6 raw sockets: take the
-                     * sender from recvfrom and prefix a synthetic header so
-                     * modules can report the hop address (review H9). */
-                    struct sockaddr_in6 from;
-                    socklen_t fl = sizeof(from);
-                    memset(&from, 0, sizeof(from));
-                    n = recvfrom(g_raw[i].fd, recv_buf + PS_PRIV_V6_SYNTH_HDR_LEN,
-                                 sizeof(recv_buf) - PS_PRIV_V6_SYNTH_HDR_LEN, MSG_DONTWAIT,
-                                 (struct sockaddr *)&from, &fl);
-                    if (n > 0) {
-                        ps_priv_build_v6_synth_hdr(recv_buf, &from.sin6_addr,
-                                                   (uint8_t)g_raw[i].proto,
-                                                   (uint16_t)n);
-                        n += PS_PRIV_V6_SYNTH_HDR_LEN;
-                    }
-                } else {
-                    n = recv(g_raw[i].fd, recv_buf, sizeof(recv_buf), MSG_DONTWAIT);
+                     * sender from the source address and prefix a synthetic
+                     * header so modules can report the hop (review H9). */
+                    ps_priv_build_v6_synth_hdr(recv_buf, &from.sin6_addr,
+                                               (uint8_t)g_raw[i].proto, (uint16_t)n);
+                    out = recv_buf;
+                    n += PS_PRIV_V6_SYNTH_HDR_LEN;
                 }
-                if (n <= 0) break;   /* drained (EAGAIN) or error */
-                size_t out_n = ps_priv_encode_response(
-                    pkt_buf, sizeof(pkt_buf),
-                    PS_OP_RAW_RESPONSE, PS_STATUS_OK, (uint16_t)i,
-                    recv_buf, (uint32_t)n);
+                size_t out_n = ps_priv_encode_raw_response(
+                    pkt_buf, sizeof(pkt_buf), (uint16_t)i, rx, out, (uint32_t)n);
                 if (out_n > 0 && send_priority_frame(pkt_buf, out_n) < 0) return -1;
             }
         }

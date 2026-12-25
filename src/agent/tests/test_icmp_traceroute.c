@@ -756,6 +756,41 @@ static void test_pacing_across_jobs(void)
     tr_shutdown(&ctx);
 }
 
+/* ------------------------------------------------------------------ */
+/* Transport timestamps (review Goal 2 item 7)                          */
+/* ------------------------------------------------------------------ */
+
+static uint64_t g_tx_stamp;
+static int fake_send_raw_ts(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
+                            const uint8_t *pkt, uint32_t len, uint64_t *sent_usec)
+{
+    fake_send_raw(c, h, ttl, d, pkt, len);
+    if (sent_usec) *sent_usec = g_tx_stamp;
+    return 0;
+}
+
+/* RTT = transport receive time - transport send time, not the times at
+ * which the agent got round to handling them. */
+static void test_rtt_uses_transport_timestamps(void)
+{
+    printf("test_rtt_uses_transport_timestamps:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    ctx.send_raw_ts = fake_send_raw_ts;
+    g_tx_stamp = g_now + 700;            /* the worker sent it 0.7 ms after the engine asked */
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("T", "192.0.2.65", "icmp");
+    tr_on_job(&ctx, &r);
+    uint16_t id = job_by_id(st, "T")->probe_id;
+    uint8_t pkt[64];
+    uint32_t n = make_echo_v4(pkt, "192.0.2.65", id, 1);   /* destination at TTL 1 */
+    g_now += 5000;                       /* handled 5 ms later ... */
+    tr_on_response(&ctx, pkt, n, g_tx_stamp + 1234, st->sock4);   /* ... but received 1.234 ms after send */
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":1,\"address\":\"192.0.2.65\",\"hostname\":\"192.0.2.65\",\"rtts\":[1.234]") == 1,
+          "ts: RTT from transport send and receive stamps");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -774,6 +809,7 @@ int main(void)
     test_late_reply_after_complete();
     test_window_staggered();
     test_pacing_across_jobs();
+    test_rtt_uses_transport_timestamps();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

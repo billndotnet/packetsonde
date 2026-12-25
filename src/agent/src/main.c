@@ -115,6 +115,22 @@ static int ctx_send_raw(ps_module_ctx_t *ctx, int handle, uint8_t ttl,
                                     dest, dest_len, pkt, len);
 }
 
+static int ctx_send_raw_ts(ps_module_ctx_t *ctx, int handle, uint8_t ttl,
+                           const struct sockaddr *dest,
+                           const uint8_t *pkt, uint32_t len, uint64_t *sent_usec)
+{
+    (void)ctx;
+    socklen_t dest_len = (dest->sa_family == AF_INET6)
+                       ? sizeof(struct sockaddr_in6)
+                       : sizeof(struct sockaddr_in);
+    uint64_t wall = 0;
+    int rc = ps_priv_client_send_raw_ts(&g_priv, (uint16_t)handle, ttl,
+                                        dest, dest_len, pkt, len, &wall);
+    if (sent_usec)
+        *sent_usec = ps_priv_wall_to_mono(wall, ps_platform_wall_usec(), ps_platform_now_usec());
+    return rc;
+}
+
 static int ctx_publish(ps_module_ctx_t *ctx,
                         const char *channel,
                         const char *json, uint32_t json_len)
@@ -879,11 +895,18 @@ static void dispatch_priv_msg(const struct ps_priv_msg *hdr,
             break;
         }
         case PS_OP_RAW_RESPONSE: {
+            /* 8-byte worker receive time (wall clock) ahead of the packet:
+             * modules get it on the monotonic clock, or the dispatch time if
+             * the worker had none. */
+            if (hdr->payload_len < 8) break;
+            uint64_t wall = 0;
+            memcpy(&wall, payload, 8);
+            uint64_t ts = ps_priv_wall_to_mono(wall, ps_platform_wall_usec(), now);
             ps_debug("main: RAW_RESPONSE handle=%d payload_len=%u",
                      hdr->handle_id, hdr->payload_len);
             ps_module_registry_dispatch_response(&g_registry,
-                                                  payload, hdr->payload_len,
-                                                  now, (int)hdr->handle_id);
+                                                  payload + 8, hdr->payload_len - 8,
+                                                  ts ? ts : now, (int)hdr->handle_id);
             break;
         }
         case PS_OP_ERROR:
@@ -1297,6 +1320,7 @@ int main(int argc, char **argv)
         ctx->create_raw_socket = ctx_create_raw_socket;
         ctx->create_raw_socket_ex = ctx_create_raw_socket_ex;
         ctx->send_raw          = ctx_send_raw;
+        ctx->send_raw_ts       = ctx_send_raw_ts;
         ctx->publish           = ctx_publish;
         ctx->log               = ctx_log;
         ctx->close_pcap        = ctx_close_pcap;

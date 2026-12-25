@@ -49,7 +49,23 @@ struct ps_module_ctx {
      * contexts: use ps_ctx_create_raw_socket_ex). */
     int  (*create_raw_socket_ex)(ps_module_ctx_t *ctx, uint8_t af, uint8_t proto,
                                  uint8_t flags, uint16_t dport_lo, uint16_t dport_hi);
+
+    /* send_raw that also reports when the packet actually left (usec on the
+     * same monotonic clock as module ticks and on_response ts_usec; 0 if
+     * unknown). May be NULL: use ps_ctx_send_raw_ts. */
+    int  (*send_raw_ts)(ps_module_ctx_t *ctx, int handle, uint8_t ttl,
+                        const struct sockaddr *dest, const uint8_t *pkt, uint32_t len,
+                        uint64_t *sent_usec);
 };
+
+static inline int ps_ctx_send_raw_ts(ps_module_ctx_t *ctx, int handle, uint8_t ttl,
+                                     const struct sockaddr *dest, const uint8_t *pkt,
+                                     uint32_t len, uint64_t *sent_usec)
+{
+    if (ctx->send_raw_ts) return ctx->send_raw_ts(ctx, handle, ttl, dest, pkt, len, sent_usec);
+    if (sent_usec) *sent_usec = 0;
+    return ctx->send_raw(ctx, handle, ttl, dest, pkt, len);
+}
 
 /* Values match PS_RAW_F_* in the priv protocol. */
 #define PS_RAW_SOCK_SEND_ONLY     0x01   /* only used to send: never read */

@@ -266,6 +266,35 @@ static inline size_t ps_priv_encode_packet_data(uint8_t *buf, size_t bufsz,
     return total;
 }
 
+/* RAW_RESPONSE: 8-byte receive time (wall clock, usec since the epoch; 0 =
+ * unknown) ahead of the packet, the same layout as PACKET_DATA. The worker
+ * takes it from the kernel (SO_TIMESTAMPNS / SO_TIMESTAMP) when it can. */
+static inline size_t ps_priv_encode_raw_response(uint8_t *buf, size_t bufsz,
+                                                  uint16_t handle_id,
+                                                  uint64_t ts_usec,
+                                                  const uint8_t *pkt, uint32_t pkt_len)
+{
+    size_t n = ps_priv_encode_packet_data(buf, bufsz, handle_id, ts_usec, pkt, pkt_len);
+    if (n) buf[0] = PS_OP_RAW_RESPONSE;   /* opcode is the first header byte */
+    return n;
+}
+
+/* The SEND_RAW acknowledgement carries an 8-byte payload: the worker's
+ * wall-clock time (usec) right after sendto(). */
+#define PS_SEND_RAW_ACK_LEN 8
+
+/* Map a worker wall-clock stamp onto the agent's monotonic clock by its age.
+ * 0 stays 0 (unknown); a stamp from the future maps to now; one older than
+ * 30 s is treated as unknown (clock stepped). */
+static inline uint64_t ps_priv_wall_to_mono(uint64_t wall_usec, uint64_t wall_now, uint64_t mono_now)
+{
+    if (wall_usec == 0) return 0;
+    if (wall_usec >= wall_now) return mono_now;
+    uint64_t age = wall_now - wall_usec;
+    if (age > 30ULL * 1000000ULL || age > mono_now) return 0;
+    return mono_now - age;
+}
+
 static inline size_t ps_priv_encode_activity(uint8_t *buf, size_t bufsz,
                                              const char *json, size_t json_len)
 {
