@@ -840,7 +840,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
             tj->af == AF_INET ? "IPv4" : "IPv6",
             is_paris ? " [PARIS]" : "");
 
-    ps_tr_start(&tj->tr, &icmp_tr_ops, tj, tj->dest_addr_str, tj->max_hops, ps_tr_now());
+    ps_tr_start(&tj->tr, &icmp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     return 0;
 }
 

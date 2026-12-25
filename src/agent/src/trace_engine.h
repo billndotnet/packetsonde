@@ -32,6 +32,14 @@
 #define PS_TR_MAX_TTL           64     /* per-TTL history depth; max_hops is clamped to this */
 #define PS_TR_RETRY_MAX_SILENT  3      /* retry only while fewer consecutive hops are silent */
 #define PS_TR_DEFAULT_DEAD_GAP  12     /* stop after this many silent hops once the path replied */
+/* Pacing: probes to low TTLs are shared by every concurrent trace (they hit
+ * the same first routers, which rate-limit ICMP errors), so they draw from a
+ * token bucket per (address family, TTL): a burst, then one per interval. */
+#define PS_TR_PACE_MAX_TTL      3
+#define PS_TR_PACE_BURST        6
+#define PS_TR_PACE_INTERVAL_USEC (500 * 1000ULL)
+/* The probes of one window go out this far apart instead of all at once. */
+#define PS_TR_STAGGER_USEC      (25 * 1000ULL)
 #define PS_TR_LINGER_USEC       (3 * 1000000ULL) /* accept late replies this long after completion */
 
 enum ps_tr_kind {
@@ -74,6 +82,7 @@ struct ps_tr_ops {
 struct ps_tr {
     const struct ps_tr_ops *ops;
     void    *owner;                 /* the module's job */
+    int      af;                    /* AF_INET / AF_INET6 (pacing key) */
     char     dest_addr[64];         /* numeric destination: an unreachable from it counts as reached */
     int      max_hops;
     int      max_dead_gap;
@@ -94,12 +103,20 @@ typedef uint64_t (*ps_tr_clock_fn)(void);
 void     ps_tr_set_clock(ps_tr_clock_fn fn);   /* NULL = ps_platform_now_usec */
 uint64_t ps_tr_now(void);
 
+/* Low-TTL pacing shared by all traces (and the Dublin module). Returns 1 and
+ * consumes a token if a probe for (af, ttl), wanted since `due`, may go out
+ * now; TTLs above PS_TR_PACE_MAX_TTL always pass. Tokens go to the request
+ * that has waited longest (oldest `due`), so retries do not starve other
+ * jobs' first probes. */
+int  ps_tr_pace_take(int af, int ttl, uint64_t due, uint64_t now);
+void ps_tr_pace_reset(void);   /* tests */
+
 /* Timeout of attempt n (0-based). */
 uint64_t ps_tr_attempt_timeout_usec(int attempt);
 
 /* Initialise and fire the first window. */
 void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
-                 const char *dest_addr, int max_hops, uint64_t now);
+                 int af, const char *dest_addr, int max_hops, uint64_t now);
 
 /* A reply matched this trace for `ttl`. attempt < 0 = unknown (the latest
  * attempt is assumed). rx_usec is the receive time. icmp_type < 0 = not an

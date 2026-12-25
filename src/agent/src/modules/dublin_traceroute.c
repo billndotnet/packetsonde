@@ -107,6 +107,8 @@ struct dublin_trace_job {
     int      consec_dead_hops;  /* consecutive hops where no flow replied (early-stop when >= MAX_DEAD_GAP) */
     uint64_t probe_sent_usec;   /* send time of the current attempt */
     int      probe_attempt;     /* 0-based attempt of the probe in flight */
+    int      send_pending;      /* the next probe is held back by low-TTL pacing */
+    uint64_t send_due;          /* ... since this time */
     int      silent_run;        /* consecutive hops where no flow replied (bounds retries) */
     int      hop_replies;       /* flows that replied at cur_hop */
     int      hop_timeouts;      /* flows that ended silent at cur_hop */
@@ -618,6 +620,17 @@ static void dublin_send_probe(ps_module_ctx_t *ctx, struct dublin_state *st,
     int flow = job->cur_flow;
     int hop  = job->cur_hop;
 
+    /* Low TTLs are shared with every other trace: wait for a pacing token
+     * (dublin_tick retries). The timeout only starts once the probe is out. */
+    const uint64_t t_now = ps_tr_now();
+    if (!job->send_pending) job->send_due = t_now;
+    if (!ps_tr_pace_take(AF_INET, hop, job->send_due, t_now)) {
+        job->send_pending  = 1;
+        job->probe_replied = 0;
+        return;
+    }
+    job->send_pending = 0;
+
     uint32_t pkt_len = build_dublin_udpv4_probe(
         buf, sizeof(buf),
         (uint8_t)hop,
@@ -678,6 +691,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             job->flows[flow].hop_count = hop;
     }
 
+    job->send_pending = 0;
     if (replied && !is_filtered) job->hop_replies++;
     else                         job->hop_timeouts++;
     job->probe_attempt = 0;
@@ -917,6 +931,7 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         }
 
         if (pr.attempt > tj->probe_attempt) continue;   /* not sent yet: not ours */
+        if (tj->send_pending && pr.attempt >= tj->probe_attempt) continue;
         uint64_t sent = tj->probe_sent_usec;
         if (pr.attempt >= 0 && tj->cur_hop <= DUBLIN_MAX_HOPS &&
             tj->flows[tj->cur_flow].sent_usec[tj->cur_hop][pr.attempt])
@@ -952,6 +967,7 @@ static void dublin_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
         struct dublin_trace_job *tj = &st->jobs[i];
         if (tj->lingering && now_usec >= tj->linger_until) { memset(tj, 0, sizeof(*tj)); continue; }
         if (!tj->active) continue;
+        if (tj->send_pending) { dublin_send_probe(ctx, st, tj); continue; }
         if (tj->probe_replied) continue;
         if (tj->probe_sent_usec == 0) continue;
 

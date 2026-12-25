@@ -7,6 +7,7 @@
 #include "platform/platform.h"
 
 #include <string.h>
+#include <sys/socket.h>
 
 static ps_tr_clock_fn g_clock;
 
@@ -19,6 +20,51 @@ uint64_t ps_tr_now(void) { return g_clock ? g_clock() : ps_platform_now_usec(); 
 static const uint64_t k_attempt_timeout_usec[PS_TR_MAX_ATTEMPTS] = {
     800 * 1000ULL, 800 * 1000ULL, 1500 * 1000ULL,
 };
+
+/* ---- low-TTL pacing ------------------------------------------------ */
+
+/* A waiter registration goes stale if the oldest waiter stops asking (its
+ * job ended); live waiters ask every tick (~1 ms). */
+#define PACE_WAIT_FRESH_USEC (50 * 1000ULL)
+
+struct pace_bucket {
+    int      init;
+    uint64_t credit;     /* usec of credit; one probe costs PS_TR_PACE_INTERVAL_USEC */
+    uint64_t last;       /* last refill */
+    uint64_t wait_due;   /* oldest `due` among denied requests */
+    uint64_t wait_at;    /* when that waiter last asked (0 = no waiter) */
+};
+
+static struct pace_bucket g_pace[2][PS_TR_PACE_MAX_TTL + 1];
+
+void ps_tr_pace_reset(void) { memset(g_pace, 0, sizeof(g_pace)); }
+
+int ps_tr_pace_take(int af, int ttl, uint64_t due, uint64_t now)
+{
+    if (ttl < 1 || ttl > PS_TR_PACE_MAX_TTL) return 1;
+    struct pace_bucket *b = &g_pace[af == AF_INET6 ? 1 : 0][ttl];
+    const uint64_t cap = PS_TR_PACE_BURST * PS_TR_PACE_INTERVAL_USEC;
+    if (!b->init) {
+        b->init   = 1;
+        b->credit = cap;
+        b->last   = now;
+    }
+    if (now > b->last) {
+        b->credit += now - b->last;
+        if (b->credit > cap) b->credit = cap;
+    }
+    b->last = now;
+
+    const int waiter = b->wait_at != 0 && now - b->wait_at <= PACE_WAIT_FRESH_USEC;
+    if (b->credit >= PS_TR_PACE_INTERVAL_USEC && (!waiter || due <= b->wait_due)) {
+        b->credit -= PS_TR_PACE_INTERVAL_USEC;
+        if (waiter) b->wait_at = 0;   /* the oldest waiter was served; the next one re-registers */
+        return 1;
+    }
+    if (!waiter || due < b->wait_due) { b->wait_due = due; b->wait_at = now; }
+    else if (due == b->wait_due)      { b->wait_at = now; }
+    return 0;
+}
 
 uint64_t ps_tr_attempt_timeout_usec(int attempt)
 {
@@ -40,8 +86,9 @@ static void pump(struct ps_tr *t, uint64_t now)
     for (int ttl = t->cur_hop; ttl <= last; ttl++) {
         struct ps_tr_hop *h = &t->hops[ttl];
         if (!h->pending || h->send_due > now) continue;
+        if (h->attempts >= PS_TR_MAX_ATTEMPTS) { h->pending = 0; continue; }
+        if (!ps_tr_pace_take(t->af, ttl, h->send_due, now)) continue;   /* try again next tick */
         h->pending = 0;
-        if (h->attempts >= PS_TR_MAX_ATTEMPTS) continue;
         const int a = h->attempts;
         uint64_t ts = t->ops->send(t, ttl, a, now);
         h->sent_usec[a] = ts ? ts : now;
@@ -60,7 +107,7 @@ static void schedule_window(struct ps_tr *t, uint64_t now)
         memset(h, 0, sizeof(*h));
         h->icmp_type = -1;
         h->pending   = 1;
-        h->send_due  = now;
+        h->send_due  = now + (uint64_t)(ttl - t->cur_hop) * PS_TR_STAGGER_USEC;
     }
 }
 
@@ -131,7 +178,7 @@ static void resolve(struct ps_tr *t, uint64_t now)
             struct ps_tr_hop *h = &t->hops[ttl];
             if (h->replied || h->attempts >= PS_TR_MAX_ATTEMPTS) continue;
             h->pending  = 1;
-            h->send_due = now;
+            h->send_due = now + (uint64_t)scheduled * PS_TR_STAGGER_USEC;
             scheduled++;
         }
         if (scheduled) { pump(t, now); return; }
@@ -145,11 +192,12 @@ static void resolve(struct ps_tr *t, uint64_t now)
 }
 
 void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
-                 const char *dest_addr, int max_hops, uint64_t now)
+                 int af, const char *dest_addr, int max_hops, uint64_t now)
 {
     memset(t, 0, sizeof(*t));
     t->ops   = ops;
     t->owner = owner;
+    t->af    = af;
     if (dest_addr) {
         strncpy(t->dest_addr, dest_addr, sizeof(t->dest_addr) - 1);
     }

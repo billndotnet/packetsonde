@@ -64,6 +64,7 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     setenv("PS_TRACEROUTE_RDNS", "off", 1);
     g_now = ps_platform_now_usec();
     ps_tr_set_clock(fake_clock);
+    ps_tr_pace_reset();
 }
 static void advance(ps_module_ctx_t *c, uint64_t ms)
 {
@@ -300,6 +301,25 @@ static void test_dublin_late_correction(void)
     dublin_shutdown(&ctx);
 }
 
+/* Goal 2 item 2: Dublin probes to low TTLs draw from the shared pacing
+ * bucket; a probe held back goes out once a token is available. */
+static void test_dublin_paced(void)
+{
+    printf("test_dublin_paced:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    for (int k = 0; k < PS_TR_PACE_BURST; k++) ps_tr_pace_take(AF_INET, 1, g_now, g_now);  /* other traces used the burst */
+    struct ps_job r = dreq("P", "192.0.2.86");
+    CHECK(dublin_on_job(&ctx, &r) == 0, "dublin pace: job accepted");
+    CHECK(g_sent_n == 0, "dublin pace: TTL-1 probe held back while the bucket is empty");
+    advance(&ctx, 300);
+    CHECK(g_sent_n == 0 && djob(st, "P")->cur_flow == 0, "dublin pace: held probe does not time out");
+    advance(&ctx, PS_TR_PACE_INTERVAL_USEC / 1000);
+    CHECK(g_sent_n == 1 && g_sent[0].ttl == 1, "dublin pace: probe sent once a token is available");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
@@ -309,6 +329,7 @@ int main(void)
     test_dublin_retry_silent();
     test_dublin_retry_bounded();
     test_dublin_late_correction();
+    test_dublin_paced();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
     printf("All tests passed.\n");

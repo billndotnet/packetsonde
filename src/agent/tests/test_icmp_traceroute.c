@@ -66,6 +66,12 @@ static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct so
     }
     return 0;
 }
+static int first_sends_for_ttl(int ttl)   /* attempt 0 only (ICMP seq == TTL) */
+{
+    int n = 0;
+    for (int i = 0; i < g_sent_n; i++) if (g_sent[i].ttl == ttl && g_sent[i].seq == ttl) n++;
+    return n;
+}
 static int sent_for_ttl(int ttl)
 {
     int n = 0;
@@ -104,6 +110,7 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     g_sent_n = 0;
     g_now = ps_platform_now_usec();
     ps_tr_set_clock(fake_clock);
+    ps_tr_pace_reset();
     setenv("PS_TRACEROUTE_RDNS", "off", 1);   /* no DNS in unit tests */
 }
 
@@ -422,6 +429,7 @@ static void test_unreachable_ends_trace(void)
 
     struct ps_job a = make_job("U", "192.0.2.50", "icmp");
     CHECK(tr_on_job(&ctx, &a) == 0, "unreach: job starts");
+    advance(&ctx, 100);   /* let the staggered window go out */
     struct trace_job *j = job_by_id(st, "U");
     uint16_t id = j->probe_id;
 
@@ -495,6 +503,7 @@ static void test_ipv6_hop_address(void)
     struct ps_job r = make_job("V6", "2001:db8::50", "icmp6");
     r.af = 6;
     CHECK(tr_on_job(&ctx, &r) == 0, "v6: job starts");
+    advance(&ctx, 100);   /* let the staggered window go out */
     struct trace_job *j = job_by_id(st, "V6");
     CHECK(j && j->af == AF_INET6, "v6: job is IPv6");
     uint16_t id = j->probe_id;
@@ -702,6 +711,51 @@ static void test_late_reply_after_complete(void)
     tr_shutdown(&ctx);
 }
 
+/* ------------------------------------------------------------------ */
+/* Pacing and staggered sends (review Goal 2 item 2)                    */
+/* ------------------------------------------------------------------ */
+
+/* The 4 probes of a window go out PS_TR_STAGGER_USEC apart, not at once. */
+static void test_window_staggered(void)
+{
+    printf("test_window_staggered:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct ps_job r = make_job("S", "192.0.2.64", "icmp");
+    tr_on_job(&ctx, &r);
+    CHECK(sent_for_ttl(1) == 1 && sent_for_ttl(2) == 0 && sent_for_ttl(4) == 0,
+          "stagger: only TTL 1 goes out at once");
+    advance(&ctx, 30);
+    CHECK(sent_for_ttl(2) == 1 && sent_for_ttl(3) == 0, "stagger: TTL 2 follows ~25 ms later");
+    advance(&ctx, 60);
+    CHECK(sent_for_ttl(3) == 1 && sent_for_ttl(4) == 1, "stagger: whole window out within ~75 ms");
+    tr_shutdown(&ctx);
+}
+
+/* Concurrent traces share low-TTL routers: probes per (family, TTL) are
+ * paced by a token bucket shared by all jobs (burst, then a steady rate). */
+static void test_pacing_across_jobs(void)
+{
+    printf("test_pacing_across_jobs:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    char id[8], dst[32];
+    for (int k = 0; k < 10; k++) {
+        snprintf(id, sizeof(id), "P%d", k);
+        snprintf(dst, sizeof(dst), "192.0.2.%d", 100 + k);
+        struct ps_job r = make_job(id, dst, "icmp");
+        tr_on_job(&ctx, &r);
+    }
+    CHECK(sent_for_ttl(1) == PS_TR_PACE_BURST, "pace: only a burst of TTL-1 probes goes out at once");
+    advance(&ctx, PS_TR_PACE_INTERVAL_USEC / 1000 + 10);
+    CHECK(sent_for_ttl(1) == PS_TR_PACE_BURST + 1, "pace: then one more per interval");
+    /* Retries of the first jobs (due later) must not starve the first
+     * probes of the others: the bucket serves the longest-waiting send. */
+    advance(&ctx, 5 * (PS_TR_PACE_INTERVAL_USEC / 1000));
+    CHECK(first_sends_for_ttl(1) == 10, "pace: every job's first TTL-1 probe sent before retries");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -718,6 +772,8 @@ int main(void)
     test_retry_bounded_by_dead_gap();
     test_late_reply_correction();
     test_late_reply_after_complete();
+    test_window_staggered();
+    test_pacing_across_jobs();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
