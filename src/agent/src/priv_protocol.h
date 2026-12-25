@@ -101,6 +101,108 @@ static inline size_t ps_priv_encode_create_raw_socket(uint8_t *buf, size_t bufsz
     return total;
 }
 
+/*
+ * CREATE_RAW_SOCKET options. The payload is either the legacy 2 bytes
+ * (af, proto) or PS_RAW_REQ_LEN bytes:
+ *   af(1) proto(1) flags(1) reserved(1) dport_lo(2) dport_hi(2)
+ * (ports in host byte order, like every other multi-byte field here).
+ *
+ *   PS_RAW_F_SEND_ONLY     the socket is only used to send: the worker does
+ *                          not read it (and on Linux drops inbound in-kernel).
+ *                          Raw UDP/TCP sockets otherwise get a copy of every
+ *                          inbound UDP/TCP packet on Linux.
+ *   PS_RAW_F_DPORT_FILTER  deliver only inbound TCP/UDP segments whose
+ *                          destination port is in [dport_lo, dport_hi]
+ *                          (Linux: classic BPF; elsewhere raw TCP/UDP sockets
+ *                          receive no such traffic anyway).
+ *
+ * ICMP / ICMPv6 sockets without options are shared: every request returns
+ * the same handle, so each reply crosses the pipe once, not once per module.
+ */
+#define PS_RAW_F_SEND_ONLY     0x01
+#define PS_RAW_F_DPORT_FILTER  0x02
+#define PS_RAW_REQ_LEN         8
+
+struct ps_raw_socket_req {
+    uint8_t  af;
+    uint8_t  proto;
+    uint8_t  flags;
+    uint16_t dport_lo;
+    uint16_t dport_hi;
+};
+
+static inline size_t ps_priv_encode_create_raw_socket_ex(uint8_t *buf, size_t bufsz,
+                                                          uint8_t af, uint8_t proto,
+                                                          uint8_t flags,
+                                                          uint16_t dport_lo, uint16_t dport_hi)
+{
+    size_t total = sizeof(struct ps_priv_msg) + PS_RAW_REQ_LEN;
+    if (total > bufsz) return 0;
+    struct ps_priv_msg hdr = {0};
+    hdr.opcode = PS_OP_CREATE_RAW_SOCKET;
+    hdr.payload_len = PS_RAW_REQ_LEN;
+    memcpy(buf, &hdr, sizeof(hdr));
+    uint8_t *p = buf + sizeof(hdr);
+    p[0] = af;
+    p[1] = proto;
+    p[2] = flags;
+    p[3] = 0;
+    memcpy(p + 4, &dport_lo, 2);
+    memcpy(p + 6, &dport_hi, 2);
+    return total;
+}
+
+/* 0 on success, -1 if the payload is too short. */
+static inline int ps_priv_decode_create_raw_socket(const uint8_t *p, uint32_t len,
+                                                   struct ps_raw_socket_req *req)
+{
+    memset(req, 0, sizeof(*req));
+    if (len < 2) return -1;
+    req->af    = p[0];
+    req->proto = p[1];
+    if (len >= PS_RAW_REQ_LEN) {
+        req->flags = p[2];
+        memcpy(&req->dport_lo, p + 4, 2);
+        memcpy(&req->dport_hi, p + 6, 2);
+    }
+    return 0;
+}
+
+/*
+ * Classic BPF, portable spelling (same layout and opcode values as Linux
+ * struct sock_filter / BSD struct bpf_insn), so the program is unit-tested
+ * everywhere and attached with SO_ATTACH_FILTER on Linux.
+ */
+struct ps_bpf_insn {
+    uint16_t code;
+    uint8_t  jt;
+    uint8_t  jf;
+    uint32_t k;
+};
+
+#define PS_BPF_LDX_B_MSH  0xb1   /* X <- 4 * (pkt[k] & 0xf)  (IP header length) */
+#define PS_BPF_LD_H_IND   0x48   /* A <- ntohs(pkt[X + k])                      */
+#define PS_BPF_JGE_K      0x35
+#define PS_BPF_JGT_K      0x25
+#define PS_BPF_RET_K      0x06
+#define PS_BPF_DPORT_FILTER_LEN 6
+
+/* For an IPv4 raw TCP/UDP socket (packets start at the IP header): accept a
+ * segment iff its destination port is in [lo, hi]. Returns the length. */
+static inline int ps_bpf_dport_filter(struct ps_bpf_insn *prog, uint16_t lo, uint16_t hi)
+{
+    const struct ps_bpf_insn p[PS_BPF_DPORT_FILTER_LEN] = {
+        { PS_BPF_LDX_B_MSH, 0, 0, 0 },
+        { PS_BPF_LD_H_IND,  0, 0, 2 },        /* TCP/UDP destination port */
+        { PS_BPF_JGE_K,     0, 2, lo },       /* < lo -> drop */
+        { PS_BPF_JGT_K,     1, 0, hi },       /* > hi -> drop */
+        { PS_BPF_RET_K,     0, 0, 0x40000 },  /* accept (whole packet) */
+        { PS_BPF_RET_K,     0, 0, 0 },        /* drop */
+    };
+    memcpy(prog, p, sizeof(p));
+    return PS_BPF_DPORT_FILTER_LEN;
+}
+
 static inline size_t ps_priv_encode_send_raw(uint8_t *buf, size_t bufsz,
                                               uint16_t handle_id, uint8_t ttl,
                                               const struct sockaddr *dest, socklen_t dest_len,

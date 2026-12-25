@@ -91,6 +91,17 @@ static int ctx_create_raw_socket(ps_module_ctx_t *ctx, uint8_t af, uint8_t proto
     return ps_priv_client_create_raw_socket(&g_priv, af, proto);
 }
 
+_Static_assert(PS_RAW_SOCK_SEND_ONLY == PS_RAW_F_SEND_ONLY &&
+               PS_RAW_SOCK_DPORT_FILTER == PS_RAW_F_DPORT_FILTER,
+               "module_api raw socket flags must match the priv protocol");
+
+static int ctx_create_raw_socket_ex(ps_module_ctx_t *ctx, uint8_t af, uint8_t proto,
+                                    uint8_t flags, uint16_t dport_lo, uint16_t dport_hi)
+{
+    (void)ctx;
+    return ps_priv_client_create_raw_socket_ex(&g_priv, af, proto, flags, dport_lo, dport_hi);
+}
+
 static int ctx_send_raw(ps_module_ctx_t *ctx, int handle, uint8_t ttl,
                          const struct sockaddr *dest,
                          const uint8_t *pkt, uint32_t len)
@@ -1284,6 +1295,7 @@ int main(int argc, char **argv)
         ps_module_ctx_t *ctx = &g_registry.instances[i].ctx;
         ctx->open_pcap         = ctx_open_pcap;
         ctx->create_raw_socket = ctx_create_raw_socket;
+        ctx->create_raw_socket_ex = ctx_create_raw_socket_ex;
         ctx->send_raw          = ctx_send_raw;
         ctx->publish           = ctx_publish;
         ctx->log               = ctx_log;

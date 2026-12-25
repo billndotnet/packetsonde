@@ -41,14 +41,24 @@ void ps_frame_writer_init(struct ps_frame_writer *w, int fd,
     w->tail_cap = tail ? tail_cap : 0;
 }
 
+void ps_frame_writer_set_priority_buffer(struct ps_frame_writer *w, uint8_t *buf, size_t cap)
+{
+    w->prio     = buf;
+    w->prio_cap = buf ? cap : 0;
+    w->prio_off = w->prio_len = 0;
+}
+
 int ps_frame_writer_pending(const struct ps_frame_writer *w)
 {
-    return w->tail_off < w->tail_len;
+    return w->tail_off < w->tail_len || w->prio_off < w->prio_len;
 }
 
 int ps_frame_writer_flush(struct ps_frame_writer *w)
 {
     if (w->broken) return PS_FRAME_BROKEN;
+    /* The started frame first, then queued priority frames (whole frames
+     * back to back, so a partial send keeps the stream aligned: nothing
+     * else is written until the backlog is empty). */
     while (w->tail_off < w->tail_len) {
         ssize_t r = send_some(w->fd, w->tail + w->tail_off, w->tail_len - w->tail_off);
         if (r < 0) { w->broken = 1; return PS_FRAME_BROKEN; }
@@ -56,7 +66,54 @@ int ps_frame_writer_flush(struct ps_frame_writer *w)
         w->tail_off += (size_t)r;
     }
     w->tail_off = w->tail_len = 0;
+    while (w->prio_off < w->prio_len) {
+        ssize_t r = send_some(w->fd, w->prio + w->prio_off, w->prio_len - w->prio_off);
+        if (r < 0) { w->broken = 1; return PS_FRAME_BROKEN; }
+        if (r == 0) return 0;
+        w->prio_off += (size_t)r;
+    }
+    w->prio_off = w->prio_len = 0;
     return 1;
+}
+
+int ps_frame_writer_send_priority(struct ps_frame_writer *w, const uint8_t *buf, size_t n)
+{
+    if (w->broken) return PS_FRAME_BROKEN;
+    if (n == 0) return PS_FRAME_SENT;
+
+    int f = ps_frame_writer_flush(w);
+    if (f < 0) return PS_FRAME_BROKEN;
+    if (f == 1 && n <= w->tail_cap) {
+        /* Nothing pending: try to send straight away. */
+        ssize_t r = send_some(w->fd, buf, n);
+        if (r < 0) { w->broken = 1; return PS_FRAME_BROKEN; }
+        if ((size_t)r == n) { w->stats.sent++; return PS_FRAME_SENT; }
+        if (r > 0) {
+            w->stats.sent++;
+            w->stats.partial++;
+            w->tail_len = n - (size_t)r;
+            w->tail_off = 0;
+            memcpy(w->tail, buf + r, w->tail_len);
+            return PS_FRAME_QUEUED;
+        }
+    }
+
+    /* Queue it behind whatever is pending. */
+    if (w->prio_len + n > w->prio_cap && w->prio_off > 0) {
+        memmove(w->prio, w->prio + w->prio_off, w->prio_len - w->prio_off);
+        w->prio_len -= w->prio_off;
+        w->prio_off  = 0;
+    }
+    if (w->prio_len + n > w->prio_cap) {
+        w->stats.dropped++;
+        w->stats.prio_dropped++;
+        return PS_FRAME_DROPPED;
+    }
+    memcpy(w->prio + w->prio_len, buf, n);
+    w->prio_len += n;
+    w->stats.sent++;
+    w->stats.prio_queued++;
+    return PS_FRAME_QUEUED;
 }
 
 int ps_frame_writer_send_lossy(struct ps_frame_writer *w,
@@ -142,3 +199,4 @@ int ps_frame_writer_send_all(struct ps_frame_writer *w,
     }
     return PS_FRAME_SENT;
 }
+

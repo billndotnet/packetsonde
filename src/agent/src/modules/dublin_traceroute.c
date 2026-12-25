@@ -784,7 +784,7 @@ static int dublin_init(ps_module_ctx_t *ctx)
     st->send_sock4 = -1;
     st->recv_sock4 = -1;
 
-    st->send_sock4 = ctx->create_raw_socket(ctx, AF_INET, IPPROTO_UDP);
+    st->send_sock4 = ps_ctx_create_raw_socket_ex(ctx, AF_INET, IPPROTO_UDP, PS_RAW_SOCK_SEND_ONLY, 0, 0);
     if (st->send_sock4 < 0) {
         ps_warn("dublin_traceroute: could not create IPv4 UDP send socket (handle=%d)",
                 st->send_sock4);

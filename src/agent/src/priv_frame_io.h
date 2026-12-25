@@ -38,6 +38,8 @@ struct ps_frame_stats {
     unsigned long dropped;  /* data frames dropped whole                         */
     unsigned long partial;  /* data frames whose first write was short (queued)  */
     unsigned long dropped_pending; /* of dropped: a remainder was still pending  */
+    unsigned long prio_queued;     /* priority frames that waited in the backlog */
+    unsigned long prio_dropped;    /* of dropped: priority frames (backlog full) */
 };
 
 struct ps_frame_writer {
@@ -46,6 +48,10 @@ struct ps_frame_writer {
     size_t   tail_cap;
     size_t   tail_off;      /* tail[tail_off, tail_len) is still to be sent   */
     size_t   tail_len;
+    uint8_t *prio;          /* optional priority backlog (whole frames)        */
+    size_t   prio_cap;
+    size_t   prio_off;      /* prio[prio_off, prio_len) is still to be sent    */
+    size_t   prio_len;
     int      broken;        /* sticky: once set, every call fails             */
     struct ps_frame_stats stats;
 };
@@ -81,5 +87,19 @@ int ps_frame_writer_send_lossy(struct ps_frame_writer *w,
  * timeout part of a frame may be in the stream, so the writer is broken. */
 int ps_frame_writer_send_all(struct ps_frame_writer *w,
                              const uint8_t *buf, size_t n, int timeout_ms);
+
+/* Priority backlog (optional): storage for whole frames that must not be
+ * dropped just because the brain is briefly backed up (trace replies,
+ * RAW_RESPONSE). Without it, send_priority behaves like send_lossy. */
+void ps_frame_writer_set_priority_buffer(struct ps_frame_writer *w, uint8_t *buf, size_t cap);
+
+/* Priority data frame, never waiting:
+ *   - nothing pending and the socket takes it  -> PS_FRAME_SENT / QUEUED (as lossy)
+ *   - otherwise it is appended to the priority backlog -> PS_FRAME_QUEUED
+ *   - the backlog is full                        -> PS_FRAME_DROPPED
+ * The backlog is written by ps_frame_writer_flush after a started frame and
+ * before any new lossy frame (lossy frames are dropped while it is not
+ * empty); ps_frame_writer_pending reports it. */
+int ps_frame_writer_send_priority(struct ps_frame_writer *w, const uint8_t *buf, size_t n);
 
 #endif /* PS_PRIV_FRAME_IO_H */

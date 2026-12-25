@@ -42,6 +42,8 @@
 #define TCP_TR_PROBES         3
 #define TCP_TR_TIMEOUT_USEC   (3 * 1000000ULL)   /* 3 seconds */
 #define TCP_TR_BASE_SRC_PORT  0x5053              /* "PS" — job_index added */
+#define TCP_TR_SRC_PORT_LO    TCP_TR_BASE_SRC_PORT
+#define TCP_TR_SRC_PORT_HI    (TCP_TR_BASE_SRC_PORT + TCP_TR_MAX_JOBS - 1)
 #define TCP_TR_DEFAULT_PORT   443
 #define TCP_TR_DEFAULT_HOPS   30
 
@@ -596,7 +598,10 @@ static int tcp_tr_init(ps_module_ctx_t *ctx)
     st->icmp_sock6 = -1;
 
     /* TCP raw socket for sending SYN probes (IPv4) */
-    st->tcp_sock4 = ctx->create_raw_socket(ctx, AF_INET, IPPROTO_TCP);
+    /* Only our source-port range: on Linux a raw TCP socket otherwise gets a
+     * copy of every inbound TCP segment (the SSH tunnel included). */
+    st->tcp_sock4 = ps_ctx_create_raw_socket_ex(ctx, AF_INET, IPPROTO_TCP, PS_RAW_SOCK_DPORT_FILTER,
+                                                TCP_TR_SRC_PORT_LO, TCP_TR_SRC_PORT_HI);
     if (st->tcp_sock4 < 0) {
         ps_warn("tcp_traceroute: could not create IPv4 TCP raw socket (handle=%d)",
                 st->tcp_sock4);

@@ -627,7 +627,7 @@ static int udp_tr_init(ps_module_ctx_t *ctx)
     st->recv_sock6 = -1;
 
     /* IPv4: raw UDP send socket (IP_HDRINCL) + raw ICMP recv socket */
-    st->send_sock4 = ctx->create_raw_socket(ctx, AF_INET, IPPROTO_UDP);
+    st->send_sock4 = ps_ctx_create_raw_socket_ex(ctx, AF_INET, IPPROTO_UDP, PS_RAW_SOCK_SEND_ONLY, 0, 0);
     if (st->send_sock4 < 0) {
         ps_warn("udp_traceroute: could not create IPv4 UDP send socket (handle=%d)",
                 st->send_sock4);
@@ -644,7 +644,7 @@ static int udp_tr_init(ps_module_ctx_t *ctx)
     }
 
     /* IPv6: raw UDP send socket + raw ICMPv6 recv socket */
-    st->send_sock6 = ctx->create_raw_socket(ctx, AF_INET6, IPPROTO_UDP);
+    st->send_sock6 = ps_ctx_create_raw_socket_ex(ctx, AF_INET6, IPPROTO_UDP, PS_RAW_SOCK_SEND_ONLY, 0, 0);
     if (st->send_sock6 < 0) {
         ps_warn("udp_traceroute: could not create IPv6 UDP send socket (handle=%d)",
                 st->send_sock6);

@@ -44,7 +44,24 @@ struct ps_module_ctx {
     int  (*close_pcap)(ps_module_ctx_t *ctx, int handle);
     int  (*capture_add)(ps_module_ctx_t *ctx, const char *iface);
     int  (*capture_remove)(ps_module_ctx_t *ctx, const char *iface);
+
+    /* Raw socket with options (PS_RAW_SOCK_* flags; may be NULL in test
+     * contexts: use ps_ctx_create_raw_socket_ex). */
+    int  (*create_raw_socket_ex)(ps_module_ctx_t *ctx, uint8_t af, uint8_t proto,
+                                 uint8_t flags, uint16_t dport_lo, uint16_t dport_hi);
 };
+
+/* Values match PS_RAW_F_* in the priv protocol. */
+#define PS_RAW_SOCK_SEND_ONLY     0x01   /* only used to send: never read */
+#define PS_RAW_SOCK_DPORT_FILTER  0x02   /* inbound TCP/UDP: dst port in [lo, hi] only */
+
+static inline int ps_ctx_create_raw_socket_ex(ps_module_ctx_t *ctx, uint8_t af, uint8_t proto,
+                                              uint8_t flags, uint16_t dport_lo, uint16_t dport_hi)
+{
+    if (ctx->create_raw_socket_ex)
+        return ctx->create_raw_socket_ex(ctx, af, proto, flags, dport_lo, dport_hi);
+    return ctx->create_raw_socket(ctx, af, proto);
+}
 
 struct ps_module {
     const char *name;

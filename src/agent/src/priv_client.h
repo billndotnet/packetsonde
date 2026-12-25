@@ -13,8 +13,22 @@ struct ps_async_msg {
     uint8_t payload[PS_PRIV_CLIENT_ASYNC_MSG_MAX];
 };
 
+/* Trace replies (RAW_RESPONSE) that arrive during a command wait get their
+ * own ring, so a burst of capture data cannot crowd them out; they are also
+ * handed out first. */
+#define PS_PRIV_CLIENT_RAW_QUEUE_SIZE 256
+#define PS_PRIV_CLIENT_RAW_MSG_MAX    2048
+
+struct ps_raw_async_msg {
+    struct ps_priv_msg hdr;
+    uint8_t payload[PS_PRIV_CLIENT_RAW_MSG_MAX];
+};
+
 struct ps_priv_client {
     int fd;
+    struct ps_raw_async_msg raw_queue[PS_PRIV_CLIENT_RAW_QUEUE_SIZE];
+    int raw_head;
+    int raw_count;
     /* Async messages (PACKET_DATA, RAW_RESPONSE) received during synchronous
      * command waits are buffered here for later processing by the event loop. */
     struct ps_async_msg async_queue[PS_PRIV_CLIENT_ASYNC_QUEUE_SIZE];
@@ -40,6 +54,11 @@ int ps_priv_client_create_raw_socket(struct ps_priv_client *pc,
                                       uint8_t af, uint8_t proto);
 
 /* Close a raw socket. Returns 0 on success, -1 on error. */
+/* Same, with PS_RAW_F_* options (send-only, inbound destination-port filter). */
+int ps_priv_client_create_raw_socket_ex(struct ps_priv_client *pc,
+                                         uint8_t af, uint8_t proto, uint8_t flags,
+                                         uint16_t dport_lo, uint16_t dport_hi);
+
 int ps_priv_client_close_raw_socket(struct ps_priv_client *pc, uint16_t handle_id);
 
 /* Send a raw packet. Returns 0 on success, -1 on error. */
