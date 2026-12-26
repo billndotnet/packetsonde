@@ -9,16 +9,21 @@
  * the per-TTL state of one trace and decides what to send and when to
  * publish:
  *
- *   - TTLs are probed PS_TR_WINDOW at a time, in parallel.
- *   - A window is resolved once every TTL up to the first terminal reply
- *     (destination reached / unreachable) has either answered or timed out.
- *   - Silent TTLs of a resolved window are re-sent (up to
- *     PS_TR_MAX_ATTEMPTS in total, each attempt waiting longer), as long as
- *     fewer than PS_TR_RETRY_MAX_SILENT consecutive hops have already gone
- *     silent. A dead tail therefore costs one timeout per window, as before.
- *     Silent TTLs in front of a terminal reply are always retried, so the
- *     destination is not reported too far away.
- *   - Hops are published in TTL order once their window is final.
+ *   - Sliding window: up to PS_TR_WINDOW TTLs are in flight (probed, neither
+ *     answered nor given up). As soon as one settles, the next TTL is
+ *     started, so a silent TTL working through its retries does not hold up
+ *     the TTLs behind it.
+ *   - Each TTL has its own timeout: 0.8 s / 0.8 s / 1.5 s per attempt until
+ *     the path has answered, then 3 x the slowest RTT seen + 100 ms (between
+ *     half of and the whole fixed value). A silent TTL is re-sent (up to
+ *     PS_TR_MAX_ATTEMPTS in total, each attempt waiting longer) unless
+ *     PS_TR_RETRY_MAX_SILENT hops directly below it have already been given
+ *     up as silent: a dead tail costs one timeout per PS_TR_WINDOW hops.
+ *   - Once a terminal reply (destination reached / unreachable) is in, no
+ *     TTL beyond it is started or retried. Silent TTLs in front of it are
+ *     always retried, so the destination is not reported too far away.
+ *   - Hops are published in TTL order, each as soon as every TTL before it
+ *     is settled (answered hops are not held back by a later silent one).
  *   - A reply for a TTL that was already published as silent (a late reply)
  *     is published again as a correction, also for PS_TR_LINGER_USEC after
  *     the trace completed. A consumer replaces the hop with the same TTL.
@@ -29,10 +34,10 @@
 
 #include <stdint.h>
 
-#define PS_TR_WINDOW            4      /* TTLs probed in parallel per round */
+#define PS_TR_WINDOW            4      /* TTLs in flight at a time */
 #define PS_TR_MAX_ATTEMPTS      3      /* first probe + 2 retries */
 #define PS_TR_MAX_TTL           64     /* per-TTL history depth; max_hops is clamped to this */
-#define PS_TR_RETRY_MAX_SILENT  3      /* retry only while fewer consecutive hops are silent */
+#define PS_TR_RETRY_MAX_SILENT  3      /* retry only while fewer hops directly below are silent */
 #define PS_TR_DEFAULT_DEAD_GAP  12     /* stop after this many silent hops once the path replied */
 /* Pacing: probes to low TTLs are shared by every concurrent trace (they hit
  * the same first routers, which rate-limit ICMP errors), so they draw from a
@@ -40,7 +45,7 @@
 #define PS_TR_PACE_MAX_TTL      3
 #define PS_TR_PACE_BURST        6
 #define PS_TR_PACE_INTERVAL_USEC (500 * 1000ULL)
-/* The probes of one window go out this far apart instead of all at once. */
+/* First probes of successive TTLs go out at least this far apart. */
 #define PS_TR_STAGGER_USEC      (25 * 1000ULL)
 #define PS_TR_LINGER_USEC       (3 * 1000000ULL) /* accept late replies this long after completion */
 
@@ -54,10 +59,11 @@ enum ps_tr_kind {
 struct ps_tr_hop {
     uint64_t sent_usec[PS_TR_MAX_ATTEMPTS]; /* send time of each attempt */
     uint64_t send_due;      /* when `pending`: the next attempt goes out at/after this time */
-    uint64_t deadline;      /* the latest attempt times out at this time */
+    uint64_t sent_at;       /* when the latest attempt went out (caller's clock; timeouts run from it) */
     uint8_t  pending;       /* an attempt is scheduled but not sent yet */
     uint8_t  attempts;      /* attempts sent so far */
     uint8_t  replied;
+    uint8_t  final;         /* given up as silent: no further attempts */
     uint8_t  published;     /* a traceroute.hop frame has been emitted */
     uint8_t  kind;          /* enum ps_tr_kind (when replied) */
     uint8_t  attempt;       /* which attempt the reply answered */
@@ -89,10 +95,14 @@ struct ps_tr {
     int      max_hops;
     int      max_dead_gap;
 
-    int      cur_hop;               /* first TTL of the current window */
+    int      cur_hop;               /* first TTL not published yet */
+    int      next_ttl;              /* first TTL not started yet */
+    int      term_ttl;              /* lowest TTL with a terminal reply (0 = none) */
+    uint64_t launch_due;            /* earliest send time of the next new TTL (stagger) */
+    int      rtt_seen;              /* a reply with a usable RTT has come in */
+    uint64_t rtt_max_usec;          /* slowest RTT seen so far (drives the timeouts) */
     int      any_reply_seen;
-    int      consec_dead_hops;      /* silent hops since the last reply (after any_reply_seen) */
-    int      silent_run;            /* silent hops since the last reply (from the start) */
+    int      consec_dead_hops;      /* published silent hops since the last reply (after any_reply_seen) */
     int      reached;
     int      done;                  /* traceroute.complete published */
     uint64_t linger_until;          /* when done: late replies accepted until then */
@@ -113,10 +123,10 @@ uint64_t ps_tr_now(void);
 int  ps_tr_pace_take(int af, int ttl, uint64_t due, uint64_t now);
 void ps_tr_pace_reset(void);   /* tests */
 
-/* Timeout of attempt n (0-based). */
+/* Fixed (longest) timeout of attempt n (0-based). */
 uint64_t ps_tr_attempt_timeout_usec(int attempt);
 
-/* Initialise and fire the first window. */
+/* Initialise and start the first TTLs. */
 void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
                  int af, const char *dest_addr, int max_hops, uint64_t now);
 

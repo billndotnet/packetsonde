@@ -590,28 +590,51 @@ static void test_tcp_windowed_retry_late(void)
         uint32_t n = mk_icmp_quote(pkt, "10.4.0.1", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
         tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     }
-    tadvance(&ctx, 900);
-    CHECK(tsent_for_ttl(3) == 2 && g_tsent[g_tsent_n - 1].seq == ((1u << 8) | 3u),
+    tadvance(&ctx, 500);
+    uint32_t last3 = 0;
+    for (int k = 0; k < g_tsent_n; k++) if (g_tsent[k].ttl == 3) last3 = g_tsent[k].seq;
+    CHECK(tsent_for_ttl(3) == 2 && last3 == ((1u << 8) | 3u),
           "tcp retry: silent TTL 3 re-sent with attempt 1 in the sequence number");
     CHECK(tsent_for_ttl(1) == 1, "tcp retry: answered TTL not re-sent");
     tadvance(&ctx, 2500);
-    CHECK(tcount("traceroute.hop", NULL) == 4 && tcount("traceroute.hop", "\"is_filtered\":true") == 1,
-          "tcp retry: window published with TTL 3 silent");
+    CHECK(tcount("traceroute.hop", "\"hop_number\":4") == 1 &&
+          tcount("traceroute.hop", "\"hop_number\":3,\"address\":\"\"") == 1,
+          "tcp retry: hops up to 4 published, TTL 3 silent");
     uint32_t n = mk_icmp_quote(pkt, "10.4.0.3", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 3);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     CHECK(tcount("traceroute.hop", "\"hop_number\":3,\"address\":\"10.4.0.3\"") == 1 &&
           tcount("traceroute.hop", "\"correction\":true") == 1, "tcp late: correction published");
 
-    /* A SYN-ACK acknowledging a retry (attempt 1, TTL 6) reaches the destination. */
-    tadvance(&ctx, 200);
-    uint32_t m = mk_tcp_reply(pkt, "192.0.2.40", j->src_port, TCP_FLAG_SYN | TCP_FLAG_ACK, 6u + 1u);
-    tcp_tr_on_response(&ctx, pkt, m, 0, st->tcp_sock4);
-    for (int t = 5; t <= 5; t++) {
-        n = mk_icmp_quote(pkt, "10.4.0.5", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
+    tcp_tr_shutdown(&ctx);
+}
+
+/* A SYN-ACK acknowledging the SYN for TTL 6 means the destination is at 6;
+ * the trace completes once TTL 5 in front of it has answered. */
+static void test_tcp_synack_completes(void)
+{
+    printf("test_tcp_synack_completes:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("R", "192.0.2.42", 443);
+    tcp_tr_on_job(&ctx, &r);
+    tadvance(&ctx, 100);
+    struct tcp_trace_job *j = tjob(st, "R");
+    uint8_t pkt[64];
+    uint32_t n;
+    for (int t = 1; t <= 4; t++) {
+        n = mk_icmp_quote(pkt, "10.4.2.1", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
         tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     }
+    tadvance(&ctx, 150);                                  /* TTLs 5-8 out */
+    uint32_t m = mk_tcp_reply(pkt, "192.0.2.42", j->src_port, TCP_FLAG_SYN | TCP_FLAG_ACK, 6u + 1u);
+    tcp_tr_on_response(&ctx, pkt, m, 0, st->tcp_sock4);
+    CHECK(tcount("traceroute.complete", NULL) == 0, "tcp reach: waits for TTL 5 in front of the destination");
+    n = mk_icmp_quote(pkt, "10.4.2.5", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 5);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     CHECK(tcount("traceroute.complete", "\"reached_destination\":true") == 1 &&
           tcount("traceroute.complete", "\"hop_count\":6") == 1, "tcp reach: SYN-ACK for TTL 6 completes at 6");
+    CHECK(tcount("traceroute.hop", NULL) == 6, "tcp reach: nothing published past the destination");
     tcp_tr_shutdown(&ctx);
 }
 
@@ -680,6 +703,7 @@ int main(void)
     test_synack_validation();
     test_tcp_unreachable_ends_trace();
     test_tcp_windowed_retry_late();
+    test_tcp_synack_completes();
     test_tcp_dead_gap();
     test_tcp_stable_source_port();
 

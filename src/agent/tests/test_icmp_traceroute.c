@@ -147,6 +147,15 @@ static uint32_t make_te_v4(uint8_t *pkt, const char *router, const char *target,
     return 56;
 }
 
+/* Reply to TTL `t` of job `j`, received `rtt_ms` after its first probe was sent. */
+static void reply_te_rtt(ps_module_ctx_t *ctx, struct icmp_tr_state *st, struct trace_job *j,
+                         const char *router, const char *target, int t, uint64_t rtt_ms)
+{
+    uint8_t pkt[64];
+    uint32_t n = make_te_v4(pkt, router, target, ICMP_TYPE_TIME_EXCEEDED, 0, j->probe_id, (uint16_t)t);
+    tr_on_response(ctx, pkt, n, j->tr.hops[t].sent_usec[0] + rtt_ms * 1000, st->sock4);
+}
+
 static struct ps_job make_job(const char *id, const char *dst, const char *method)
 {
     struct ps_job j;
@@ -539,9 +548,9 @@ static uint16_t last_seq_for_ttl(int ttl)
     return 0;
 }
 
-/* Only the silent TTL of a window is re-sent, with the attempt number in the
- * high byte of the ICMP sequence, and nothing is published until the window
- * is resolved. */
+/* Only the silent TTL is re-sent, with the attempt number in the high byte
+ * of the ICMP sequence; the hops before it are published at once, the hops
+ * after it once it is settled. */
 static void test_retry_silent_ttls_only(void)
 {
     printf("test_retry_silent_ttls_only:\n");
@@ -561,14 +570,14 @@ static void test_retry_silent_ttls_only(void)
         uint32_t n = make_te_v4(pkt, rt[t], "192.0.2.60", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
         tr_on_response(&ctx, pkt, n, 0, st->sock4);
     }
-    CHECK(count_pub("traceroute.hop", NULL) == 0, "retry: nothing published before the window resolves");
+    CHECK(count_pub("traceroute.hop", NULL) == 2, "retry: hops before the silent TTL published, hop 4 held (in order)");
 
     advance(&ctx, 850);
     CHECK(sent_for_ttl(3) == 2, "retry: silent TTL 3 re-sent after the first timeout");
     CHECK(sent_for_ttl(1) == 1 && sent_for_ttl(2) == 1 && sent_for_ttl(4) == 1,
           "retry: answered TTLs are not re-sent");
     CHECK(last_seq_for_ttl(3) == ((1 << 8) | 3), "retry: attempt 1 rides in the sequence high byte");
-    CHECK(count_pub("traceroute.hop", NULL) == 0, "retry: still nothing published while retrying");
+    CHECK(count_pub("traceroute.hop", NULL) == 2, "retry: nothing more published while retrying");
 
     advance(&ctx, 850);
     CHECK(sent_for_ttl(3) == 3, "retry: second retry sent");
@@ -576,11 +585,10 @@ static void test_retry_silent_ttls_only(void)
 
     uint32_t n = make_te_v4(pkt, rt[3], "192.0.2.60", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)((2 << 8) | 3));
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
-    CHECK(count_pub("traceroute.hop", NULL) == 4, "retry: window published once TTL 3 answered");
+    CHECK(count_pub("traceroute.hop", NULL) == 4, "retry: hops 3-4 published once TTL 3 answered");
     CHECK(count_pub("traceroute.hop", "\"address\":\"10.0.0.3\"") == 1, "retry: TTL 3 has its responder");
     CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 0, "retry: no silent hop published");
-    advance(&ctx, 200);
-    CHECK(sent_for_ttl(5) == 1, "retry: next window sent");
+    CHECK(sent_for_ttl(5) >= 1, "retry: later TTLs were probed meanwhile");
     tr_shutdown(&ctx);
 }
 
@@ -596,12 +604,8 @@ static void test_retry_bounded_by_dead_gap(void)
     struct ps_job r = make_job("G", "192.0.2.61", "icmp");
     tr_on_job(&ctx, &r);
     advance(&ctx, 200);
-    uint16_t id = job_by_id(st, "G")->probe_id;
-    uint8_t pkt[64];
-    for (int t = 1; t <= 4; t++) {
-        uint32_t n = make_te_v4(pkt, "10.0.1.1", "192.0.2.61", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
-        tr_on_response(&ctx, pkt, n, 0, st->sock4);
-    }
+    /* A slow path (500 ms RTTs), so the fixed timeouts apply. */
+    for (int t = 1; t <= 4; t++) reply_te_rtt(&ctx, st, job_by_id(st, "G"), "10.0.1.1", "192.0.2.61", t, 500);
     CHECK(count_pub("traceroute.hop", NULL) == 4, "deadgap: hops 1-4 published");
 
     /* Window 5..8 is dark: retried twice (0.8 s + 0.8 s + 1.5 s). */
@@ -651,15 +655,15 @@ static void test_late_reply_correction(void)
         tr_on_response(&ctx, pkt, n, 0, st->sock4);
     }
     advance(&ctx, 800 + 800 + 1500 + 50);
-    CHECK(count_pub("traceroute.hop", NULL) == 4, "late: window published");
-    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 1, "late: TTL 3 published silent");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":4") == 1, "late: hops up to 4 published");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3,\"address\":\"\"") == 1, "late: TTL 3 published silent");
     CHECK(count_pub("traceroute.hop", "correction") == 0, "late: normal frames carry no correction key");
 
     /* The first attempt's reply finally arrives, 2.5 s after it was sent. */
     uint64_t sent0 = j->tr.hops[3].sent_usec[0];
     uint32_t n = make_te_v4(pkt, "10.0.2.3", "192.0.2.62", ICMP_TYPE_TIME_EXCEEDED, 0, id, 3);
     tr_on_response(&ctx, pkt, n, sent0 + 2500000, st->sock4);
-    CHECK(count_pub("traceroute.hop", NULL) == 5, "late: a corrected hop frame is published");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3") == 2, "late: a corrected hop frame is published");
     CHECK(count_pub("traceroute.hop", "\"correction\":true") == 1, "late: frame marked correction");
     CHECK(count_pub("traceroute.hop",
                     "\"hop_number\":3,\"address\":\"10.0.2.3\",\"hostname\":\"10.0.2.3\",\"rtts\":[2500.000],\"is_filtered\":false") == 1,
@@ -810,10 +814,8 @@ static void test_terminal_behind_silent_reprobed(void)
     advance(&ctx, 100);
     uint16_t id = job_by_id(st, "D")->probe_id;
     uint8_t pkt[64];
-    for (int t = 1; t <= 4; t++) {
-        uint32_t n = make_te_v4(pkt, "10.0.5.1", "192.0.2.66", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
-        tr_on_response(&ctx, pkt, n, 0, st->sock4);
-    }
+    /* A slow path (500 ms RTTs), so the fixed timeouts apply. */
+    for (int t = 1; t <= 4; t++) reply_te_rtt(&ctx, st, job_by_id(st, "D"), "10.0.5.1", "192.0.2.66", t, 500);
     advance(&ctx, 3500);                          /* 5..8 dark, retried (with stagger) */
     advance(&ctx, 1000);                          /* 9..12 dark, not retried */
     CHECK(sent_for_ttl(9) == 1 && count_pub("traceroute.hop", NULL) == 12, "dest: path went dark (retries off)");
@@ -828,6 +830,143 @@ static void test_terminal_behind_silent_reprobed(void)
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
     CHECK(count_pub("traceroute.complete", "\"hop_count\":13") == 1, "dest: destination reported at TTL 13, not 14");
     CHECK(count_pub("traceroute.hop", "\"hop_number\":14") == 0, "dest: no hop published past the destination");
+    tr_shutdown(&ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sliding window: a silent TTL does not stall the trace                */
+/* ------------------------------------------------------------------ */
+
+/* A hop is published as soon as every TTL before it is settled, and TTLs
+ * beyond a silent one keep being probed while it is retried. */
+static void test_silent_ttl_does_not_stall(void)
+{
+    printf("test_silent_ttl_does_not_stall:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("SL", "192.0.2.70", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 100);
+    uint16_t id = job_by_id(st, "SL")->probe_id;
+    uint8_t pkt[64];
+    uint32_t n;
+    for (int t = 1; t <= 4; t++) {
+        if (t == 3) continue;
+        n = make_te_v4(pkt, "10.0.7.1", "192.0.2.70", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
+        tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    }
+    CHECK(count_pub("traceroute.hop", NULL) == 2 && count_pub("traceroute.hop", "\"hop_number\":2") == 1,
+          "slide: hops 1-2 published at once, not after TTL 3's retries");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":4") == 0, "slide: hop 4 waits for TTL 3 (in order)");
+
+    advance(&ctx, 100);
+    CHECK(sent_for_ttl(5) == 1 && sent_for_ttl(6) == 1 && sent_for_ttl(7) == 1,
+          "slide: TTLs 5-7 probed while TTL 3 is still waiting");
+    CHECK(sent_for_ttl(8) == 0, "slide: at most 4 TTLs in flight");
+    for (int t = 5; t <= 7; t++) {
+        n = make_te_v4(pkt, "10.0.7.2", "192.0.2.70", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
+        tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    }
+    advance(&ctx, 100);
+    CHECK(sent_for_ttl(8) == 1 && sent_for_ttl(10) == 1, "slide: the window keeps sliding");
+    CHECK(count_pub("traceroute.hop", NULL) == 2, "slide: nothing published past the unsettled TTL 3");
+
+    advance(&ctx, 600);
+    CHECK(sent_for_ttl(3) >= 2, "slide: TTL 3 retried on its own timeout");
+    n = make_te_v4(pkt, "10.0.7.3", "192.0.2.70", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)((1 << 8) | 3));
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", NULL) == 7 && count_pub("traceroute.hop", "\"hop_number\":7") == 1,
+          "slide: TTL 3 answered: hops 3-7 published in order");
+    CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 0, "slide: no silent hop");
+    tr_shutdown(&ctx);
+}
+
+/* The destination answers while a TTL before it is still silent: nothing
+ * beyond the destination is probed again, and the trace ends at it. */
+static void test_slide_stops_at_destination(void)
+{
+    printf("test_slide_stops_at_destination:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("SD", "192.0.2.71", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 100);
+    uint16_t id = job_by_id(st, "SD")->probe_id;
+    uint8_t pkt[64];
+    uint32_t n = make_te_v4(pkt, "10.0.8.1", "192.0.2.71", ICMP_TYPE_TIME_EXCEEDED, 0, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    n = make_echo_v4(pkt, "192.0.2.71", id, 3);          /* destination at TTL 3; TTL 2 silent */
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 3200);                                  /* TTL 2 runs out of retries */
+    CHECK(sent_for_ttl(2) == 3, "slide dest: silent TTL 2 before the destination fully retried");
+    CHECK(sent_for_ttl(6) == 0 && sent_for_ttl(7) == 0, "slide dest: no new TTLs once the destination answered");
+    CHECK(count_pub("traceroute.hop", NULL) == 3 && count_pub("traceroute.complete", "\"hop_count\":3") == 1,
+          "slide dest: trace ends at the destination");
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"reached\"") == 1, "slide dest: reason=reached");
+    tr_shutdown(&ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Timeouts follow the RTTs seen on the path                            */
+/* ------------------------------------------------------------------ */
+
+/* Once the path has answered, a silent TTL is not given the full fixed wait:
+ * the timeout is 3 x the slowest RTT seen + 100 ms, at least half and at
+ * most the whole fixed timeout of that attempt. */
+static void test_timeout_follows_path_rtt(void)
+{
+    printf("test_timeout_follows_path_rtt:\n");
+    CHECK(ps_tr_attempt_timeout_usec(0) == 800000 && ps_tr_attempt_timeout_usec(2) == 1500000,
+          "rtt timeout: fixed timeouts unchanged (no reply seen yet)");
+
+    /* Fast path (30 ms): the floor applies, 400 ms / 400 ms / 750 ms. */
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("TO", "192.0.2.80", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 100);
+    struct trace_job *j = job_by_id(st, "TO");
+    for (int t = 1; t <= 4; t++) if (t != 3) reply_te_rtt(&ctx, st, j, "10.0.9.1", "192.0.2.80", t, 30);
+    advance(&ctx, 300);                               /* TTL 3 was sent at 50 ms; now 400 ms */
+    CHECK(sent_for_ttl(3) == 1, "rtt timeout: not before the 400 ms floor");
+    advance(&ctx, 100);
+    CHECK(sent_for_ttl(3) == 2, "rtt timeout: fast path, TTL 3 retried after 400 ms, not 800 ms");
+    advance(&ctx, 420);
+    CHECK(sent_for_ttl(3) == 3, "rtt timeout: second retry 400 ms later");
+    advance(&ctx, 650);
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3") == 0, "rtt timeout: last attempt waits at least 750 ms");
+    advance(&ctx, 100);
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3,\"address\":\"\"") == 1,
+          "rtt timeout: TTL 3 given up after 1.55 s instead of 3.1 s");
+    tr_shutdown(&ctx);
+
+    /* Slower path (200 ms): 3 x 200 + 100 = 700 ms. */
+    fake_ctx_init(&ctx); tr_init(&ctx); st = ctx.userdata;
+    struct ps_job r2 = make_job("TP", "192.0.2.81", "icmp");
+    tr_on_job(&ctx, &r2);
+    advance(&ctx, 250);
+    j = job_by_id(st, "TP");
+    for (int t = 1; t <= 4; t++) if (t != 3) reply_te_rtt(&ctx, st, j, "10.0.9.1", "192.0.2.81", t, 200);
+    advance(&ctx, 450);                               /* 700 ms on the clock, TTL 3 sent at 50 ms */
+    CHECK(sent_for_ttl(3) == 1, "rtt timeout: 200 ms path, no retry at 650 ms");
+    advance(&ctx, 80);
+    CHECK(sent_for_ttl(3) == 2, "rtt timeout: 200 ms path, retry after 700 ms");
+    tr_shutdown(&ctx);
+
+    /* Slow path (400 ms): 3 x 400 + 100 is above the fixed timeout, which caps it. */
+    fake_ctx_init(&ctx); tr_init(&ctx); st = ctx.userdata;
+    struct ps_job r3 = make_job("TQ", "192.0.2.82", "icmp");
+    tr_on_job(&ctx, &r3);
+    advance(&ctx, 450);
+    j = job_by_id(st, "TQ");
+    for (int t = 1; t <= 4; t++) if (t != 3) reply_te_rtt(&ctx, st, j, "10.0.9.1", "192.0.2.82", t, 400);
+    advance(&ctx, 350);                               /* 800 ms on the clock, TTL 3 sent at 50 ms */
+    CHECK(sent_for_ttl(3) == 1, "rtt timeout: slow path keeps the fixed 800 ms");
+    advance(&ctx, 80);
+    CHECK(sent_for_ttl(3) == 2, "rtt timeout: slow path retries after 800 ms");
     tr_shutdown(&ctx);
 }
 
@@ -851,6 +990,9 @@ int main(void)
     test_pacing_across_jobs();
     test_rtt_uses_transport_timestamps();
     test_terminal_behind_silent_reprobed();
+    test_silent_ttl_does_not_stall();
+    test_slide_stops_at_destination();
+    test_timeout_follows_path_rtt();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

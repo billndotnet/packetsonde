@@ -15,8 +15,9 @@ void ps_tr_set_clock(ps_tr_clock_fn fn) { g_clock = fn; }
 
 uint64_t ps_tr_now(void) { return g_clock ? g_clock() : ps_platform_now_usec(); }
 
-/* Wait per attempt: the first probe and the first retry wait 800 ms, the
- * last retry 1.5 s (slow or rate-limited hops get a longer chance). */
+/* Longest wait per attempt: the first probe and the first retry wait 800 ms,
+ * the last retry 1.5 s (slow or rate-limited hops get a longer chance). Once
+ * the path has answered, the wait follows its RTTs: see timeout_usec. */
 static const uint64_t k_attempt_timeout_usec[PS_TR_MAX_ATTEMPTS] = {
     800 * 1000ULL, 800 * 1000ULL, 1500 * 1000ULL,
 };
@@ -73,64 +74,119 @@ uint64_t ps_tr_attempt_timeout_usec(int attempt)
     return k_attempt_timeout_usec[attempt];
 }
 
-static int window_last(const struct ps_tr *t)
+/* Timeout of attempt `attempt` of this trace. Before anything has answered:
+ * the fixed timeout. After that: 3 x the slowest RTT seen so far + 100 ms,
+ * kept between half the fixed timeout and the fixed timeout. A reply that
+ * comes in after its attempt timed out is still used (the TTL is being
+ * retried, or it is corrected), so a short timeout costs a probe, not a hop. */
+static uint64_t timeout_usec(const struct ps_tr *t, int attempt)
 {
-    int last = t->cur_hop + PS_TR_WINDOW - 1;
-    return last > t->max_hops ? t->max_hops : last;
+    const uint64_t fixed = ps_tr_attempt_timeout_usec(attempt);
+    if (!t->rtt_seen) return fixed;
+    uint64_t w = 3 * t->rtt_max_usec + 100 * 1000ULL;
+    if (w < fixed / 2) w = fixed / 2;
+    return w > fixed ? fixed : w;
+}
+
+static int settled(const struct ps_tr_hop *h) { return h->replied || h->final; }
+
+/* A TTL past a terminal reply: no longer of interest. */
+static int beyond_terminal(const struct ps_tr *t, int ttl)
+{
+    return t->term_ttl && ttl > t->term_ttl;
+}
+
+/* Hops given up as silent directly below `ttl`. A TTL that is still being
+ * probed is skipped (it may yet answer); a reply ends the run. */
+static int silent_below(const struct ps_tr *t, int ttl)
+{
+    int n = 0;
+    for (int k = ttl - 1; k >= 1; k--) {
+        const struct ps_tr_hop *h = &t->hops[k];
+        if (h->replied) break;
+        if (h->final) n++;
+    }
+    return n;
 }
 
 /* Send every scheduled attempt that is due. */
 static void pump(struct ps_tr *t, uint64_t now)
 {
-    const int last = window_last(t);
-    for (int ttl = t->cur_hop; ttl <= last; ttl++) {
+    for (int ttl = t->cur_hop; ttl < t->next_ttl; ttl++) {
         struct ps_tr_hop *h = &t->hops[ttl];
         if (!h->pending || h->send_due > now) continue;
-        if (h->attempts >= PS_TR_MAX_ATTEMPTS) { h->pending = 0; continue; }
+        if (h->attempts >= PS_TR_MAX_ATTEMPTS || beyond_terminal(t, ttl)) { h->pending = 0; continue; }
         if (!ps_tr_pace_take(t->af, ttl, h->send_due, now)) continue;   /* try again next tick */
         h->pending = 0;
         const int a = h->attempts;
         uint64_t ts = t->ops->send(t, ttl, a, now);
         h->sent_usec[a] = ts ? ts : now;
         h->attempts++;
-        /* The deadline runs on the caller's clock (a transport timestamp may
-         * come from a different clock; it is only used for the RTT). */
-        h->deadline = now + ps_tr_attempt_timeout_usec(a);
+        /* Timeouts run on the caller's clock (a transport timestamp may come
+         * from a different clock; it is only used for the RTT). */
+        h->sent_at = now;
     }
 }
 
-static void schedule_window(struct ps_tr *t, uint64_t now)
+/* Start probing new TTLs while fewer than PS_TR_WINDOW are in flight. Once a
+ * terminal reply is in, nothing beyond it is started. */
+static void launch(struct ps_tr *t, uint64_t now)
 {
-    const int last = window_last(t);
-    for (int ttl = t->cur_hop; ttl <= last; ttl++) {
-        struct ps_tr_hop *h = &t->hops[ttl];
+    if (t->term_ttl) return;
+    int inflight = 0;
+    for (int ttl = t->cur_hop; ttl < t->next_ttl; ttl++)
+        if (!settled(&t->hops[ttl])) inflight++;
+    while (inflight < PS_TR_WINDOW && t->next_ttl <= t->max_hops) {
+        struct ps_tr_hop *h = &t->hops[t->next_ttl];
         memset(h, 0, sizeof(*h));
         h->icmp_type = -1;
         h->pending   = 1;
-        h->send_due  = now + (uint64_t)(ttl - t->cur_hop) * PS_TR_STAGGER_USEC;
+        h->send_due  = t->launch_due > now ? t->launch_due : now;
+        t->launch_due = h->send_due + PS_TR_STAGGER_USEC;
+        t->next_ttl++;
+        inflight++;
     }
 }
 
-static int is_terminal(const struct ps_tr_hop *h)
+/* An attempt timed out: schedule the next one, or give the TTL up as silent.
+ * Retries stop once the path below has gone dark (bounded cost on a dead
+ * tail). A silent TTL in front of a terminal reply is always retried: the
+ * destination may be closer than the TTL that answered (several TTLs in
+ * flight reach it, and only a later one may have been answered). */
+static void expire(struct ps_tr *t, uint64_t now)
 {
-    return h->replied && (h->kind == PS_TR_KIND_DEST || h->kind == PS_TR_KIND_UNREACH);
+    for (int ttl = t->cur_hop; ttl < t->next_ttl; ttl++) {
+        struct ps_tr_hop *h = &t->hops[ttl];
+        if (settled(h) || h->pending || h->attempts == 0) continue;
+        if (now < h->sent_at + timeout_usec(t, h->attempts - 1)) continue;
+        if (beyond_terminal(t, ttl)) continue;
+        const int before_terminal = t->term_ttl && ttl < t->term_ttl;
+        if (h->attempts < PS_TR_MAX_ATTEMPTS &&
+            (before_terminal || silent_below(t, ttl) < PS_TR_RETRY_MAX_SILENT)) {
+            h->pending  = 1;
+            h->send_due = now;
+        } else {
+            h->final = 1;
+        }
+    }
 }
 
-/* Publish the window up to `end` in order; returns 1 if the trace ended. */
-static int publish_window(struct ps_tr *t, int end, uint64_t now)
+/* Publish, in TTL order, every hop whose predecessors are all settled.
+ * Returns 1 if the trace ended. */
+static int publish_ready(struct ps_tr *t, uint64_t now)
 {
-    for (int ttl = t->cur_hop; ttl <= end; ttl++) {
+    while (t->cur_hop < t->next_ttl && settled(&t->hops[t->cur_hop])) {
+        const int ttl = t->cur_hop;
         struct ps_tr_hop *h = &t->hops[ttl];
         h->published = 1;
+        t->cur_hop++;
         t->ops->publish_hop(t, ttl, h, 0);
 
         if (h->replied) {
             t->any_reply_seen   = 1;
             t->consec_dead_hops = 0;
-            t->silent_run       = 0;
-        } else {
-            t->silent_run++;
-            if (t->any_reply_seen) t->consec_dead_hops++;
+        } else if (t->any_reply_seen) {
+            t->consec_dead_hops++;
         }
 
         const int unreach = h->replied && h->kind == PS_TR_KIND_UNREACH;
@@ -154,44 +210,12 @@ static int publish_window(struct ps_tr *t, int end, uint64_t now)
     return 0;
 }
 
-/* If the current window is resolved, retry its silent TTLs or publish it
- * and move on. */
-static void resolve(struct ps_tr *t, uint64_t now)
+static void step(struct ps_tr *t, uint64_t now)
 {
     if (t->done) return;
-    const int last = window_last(t);
-    int end = last;
-    for (int ttl = t->cur_hop; ttl <= last; ttl++) {
-        const struct ps_tr_hop *h = &t->hops[ttl];
-        if (h->replied) {
-            if (is_terminal(h)) { end = ttl; break; }  /* later TTLs don't matter */
-            continue;
-        }
-        if (h->pending || h->attempts == 0 || now < h->deadline) return;  /* still waiting */
-    }
-
-    /* Retry the silent TTLs before the first terminal reply, unless the path
-     * has already gone dark for a while (bounded cost on a dead tail). A
-     * terminal reply behind silent TTLs is always worth re-probing them:
-     * the destination may be closer than the TTL that answered (several
-     * TTLs of a window reach it, and only a later one may have replied). */
-    const int terminal_seen = end < last || is_terminal(&t->hops[end]);
-    if (t->silent_run < PS_TR_RETRY_MAX_SILENT || terminal_seen) {
-        int scheduled = 0;
-        for (int ttl = t->cur_hop; ttl <= end; ttl++) {
-            struct ps_tr_hop *h = &t->hops[ttl];
-            if (h->replied || h->attempts >= PS_TR_MAX_ATTEMPTS) continue;
-            h->pending  = 1;
-            h->send_due = now + (uint64_t)scheduled * PS_TR_STAGGER_USEC;
-            scheduled++;
-        }
-        if (scheduled) { pump(t, now); return; }
-    }
-
-    if (publish_window(t, end, now)) return;
-
-    t->cur_hop += PS_TR_WINDOW;
-    schedule_window(t, now);
+    expire(t, now);
+    if (publish_ready(t, now)) return;
+    launch(t, now);
     pump(t, now);
 }
 
@@ -210,20 +234,18 @@ void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
     t->max_hops     = max_hops;
     t->max_dead_gap = PS_TR_DEFAULT_DEAD_GAP;
     t->cur_hop      = 1;
-    schedule_window(t, now);
-    pump(t, now);
+    t->next_ttl     = 1;
+    step(t, now);
 }
 
-/* After a late reply, recount the silent run behind the last published hop,
- * so the retry bound and the dead-gap stop see the path as it really is. */
+/* After a late reply, recount the silent hops at the top of what has been
+ * published, so the dead-gap stop sees the path as it really is. (The retry
+ * bound reads the hops themselves: see silent_below.) */
 static void recount_silent(struct ps_tr *t)
 {
-    int run = 0, top = 0;
-    for (int ttl = t->max_hops; ttl >= 1; ttl--)
-        if (t->hops[ttl].published) { top = ttl; break; }
-    for (int ttl = top; ttl >= 1 && !t->hops[ttl].replied; ttl--) run++;
+    int run = 0;
+    for (int ttl = t->cur_hop - 1; ttl >= 1 && !t->hops[ttl].replied; ttl--) run++;
     t->any_reply_seen   = 1;
-    t->silent_run       = run;
     t->consec_dead_hops = run;
 }
 
@@ -253,6 +275,10 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
     h->icmp_type = (int16_t)icmp_type;
     h->icmp_code = (int16_t)icmp_code;
     h->rtt_ms    = rx_usec > sent ? (double)(rx_usec - sent) / 1000.0 : 0.0;
+    if (rx_usec > sent) {
+        if (rx_usec - sent > t->rtt_max_usec) t->rtt_max_usec = rx_usec - sent;
+        t->rtt_seen = 1;
+    }
     if (addr) {
         strncpy(h->addr, addr, sizeof(h->addr) - 1);
         h->addr[sizeof(h->addr) - 1] = '\0';
@@ -263,13 +289,24 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
         if (!t->done) recount_silent(t);
         return 1;
     }
-    resolve(t, now);
+    h->final = 0;   /* given up but not published yet: it answered after all */
+
+    if (kind == PS_TR_KIND_DEST || kind == PS_TR_KIND_UNREACH) {
+        if (!t->term_ttl || ttl < t->term_ttl) t->term_ttl = ttl;
+        /* TTLs in front of it that were given up on a dark path get their
+         * remaining attempts after all (see expire). */
+        for (int k = t->cur_hop; k < t->term_ttl; k++) {
+            struct ps_tr_hop *b = &t->hops[k];
+            if (b->final && b->attempts < PS_TR_MAX_ATTEMPTS) {
+                b->final = 0; b->pending = 1; b->send_due = now;
+            }
+        }
+    }
+    step(t, now);
     return 1;
 }
 
 void ps_tr_tick(struct ps_tr *t, uint64_t now)
 {
-    if (t->done) return;
-    pump(t, now);
-    resolve(t, now);
+    step(t, now);
 }

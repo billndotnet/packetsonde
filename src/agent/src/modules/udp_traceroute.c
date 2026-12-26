@@ -1,13 +1,22 @@
 /*
  * udp_traceroute.c — Dual-stack UDP traceroute module for PacketSonde Agent
  *
- * Traditional Unix traceroute method. Sends UDP packets to high ports
- * (33434 + hop) with incrementing TTL. Intermediate routers return
- * ICMP Time Exceeded. The destination returns ICMP Port Unreachable.
+ * UDP probes to a high port with incrementing TTL. Intermediate routers
+ * return ICMP Time Exceeded. The destination returns ICMP Port Unreachable.
  *
- * Probe identifier: source port 0x5053 ("PS").
- * Hop identification: destination port = 33434 + hop (1-based).
- * Payload: 2-byte job_index + 2-byte probe_index (4 bytes total).
+ * One flow per trace (Paris style): every probe of a trace has the same
+ * 5-tuple -- source port 0x5053 ("PS") + job slot, destination port 33434 --
+ * so per-flow load balancers (ECMP) send all TTLs down one path. The classic
+ * scheme (destination port = 33434 + hop) makes each TTL its own flow: where
+ * two branches differ in length, alternate TTLs land on different branches
+ * and the trace shows a router twice and skips its neighbour.
+ *
+ * Probe identification: the TTL and the attempt are coded in the UDP length
+ * (udp_tr_len). The length is not part of the ECMP hash, is inside the 8
+ * bytes of transport header every ICMP error quotes, and comes back intact
+ * through NAT and NAT64 (464XLAT) -- the IP id does not survive NAT64, and a
+ * NAT may rewrite the checksum.
+ * Payload: 2-byte job_index + 2-byte attempt, then zero padding.
  */
 
 #include <stdio.h>
@@ -40,8 +49,9 @@
                                                   * UDP_TR_SRC_PORT + i so replies identify
                                                   * the job (review H7) */
 #define UDP_TR_MAX_HOPS      PS_TR_MAX_TTL       /* engine history depth */
-#define UDP_TR_PAYLOAD       4                   /* + attempt bytes of padding */
-#define UDP_TR_BASE_DST_PORT 33434
+#define UDP_TR_PAYLOAD       4                   /* + padding that codes TTL and attempt */
+#define UDP_TR_DST_PORT      33434               /* every probe: one flow per trace */
+#define UDP_TR_MAX_UDP_LEN   (8 + UDP_TR_PAYLOAD + UDP_TR_MAX_HOPS * PS_TR_MAX_ATTEMPTS)
 #define UDP_TR_DEFAULT_HOPS  30
 
 /* ICMP type/code values */
@@ -57,9 +67,9 @@
 /* Structures                                                           */
 /* ------------------------------------------------------------------ */
 
-/* One trace. Probes for TTL t go to dst port 33434 + t from the job's own
- * source port; the attempt number is carried in the UDP length (payload
- * padded by `attempt` bytes), which ICMP errors quote back. TTL scheduling,
+/* One trace. All probes go to dst port 33434 from the job's own source port;
+ * the TTL and the attempt number are carried in the UDP length (udp_tr_len),
+ * which ICMP errors quote back. TTL scheduling,
  * retries, the dead gap and late-reply corrections are the shared trace
  * engine's (trace_engine.h). */
 struct udp_trace_job {
@@ -88,6 +98,26 @@ struct udp_tr_state {
     int            recv_sock6;   /* IPv6 ICMPv6 raw recv socket */
     struct udp_trace_job jobs[UDP_TR_MAX_JOBS];
 };
+
+/* ------------------------------------------------------------------ */
+/* Probe identity in the UDP length                                     */
+/* ------------------------------------------------------------------ */
+
+/* UDP length (header + payload) of attempt `attempt` (0-based) for `ttl`. */
+static uint16_t udp_tr_len(int ttl, int attempt)
+{
+    return (uint16_t)(8 + UDP_TR_PAYLOAD + (ttl - 1) * PS_TR_MAX_ATTEMPTS + attempt);
+}
+
+/* Inverse of udp_tr_len. Returns 0 if `len` is not a length we send. */
+static int udp_tr_decode(uint16_t len, int *ttl, int *attempt)
+{
+    if (len < 8 + UDP_TR_PAYLOAD || len >= UDP_TR_MAX_UDP_LEN) return 0;
+    const int code = len - 8 - UDP_TR_PAYLOAD;
+    *ttl     = code / PS_TR_MAX_ATTEMPTS + 1;
+    *attempt = code % PS_TR_MAX_ATTEMPTS;
+    return 1;
+}
 
 /* ------------------------------------------------------------------ */
 /* Checksum                                                             */
@@ -161,25 +191,23 @@ static uint16_t udp_checksum_v4(const struct in_addr *src,
 
 /*
  * Build an IPv4 UDP probe with IP_HDRINCL:
- *   [20-byte IP header][8-byte UDP header][4-byte payload]
+ *   [20-byte IP header][8-byte UDP header][payload: 4 bytes + padding]
  *
- * Returns total length (32), or 0 on error.
- * buf must be at least 32 bytes.
+ * Returns the total length (20 + udp_tr_len(ttl, attempt)), or 0 on error.
  */
 static uint32_t build_udpv4_probe(uint8_t *buf, size_t bufsz,
                                    uint8_t ttl,
                                    const struct sockaddr_in *dst,
-                                   int hop,
                                    uint16_t job_index,
                                    uint16_t probe_index,
                                    uint16_t src_port)
 {
-    /* probe_index = attempt: the payload is padded by that many bytes so the
-     * quoted UDP length identifies the attempt. */
-    const uint16_t udp_total = (uint16_t)(8 + UDP_TR_PAYLOAD + probe_index);
+    /* probe_index = attempt. The payload is padded so the quoted UDP length
+     * identifies the TTL and the attempt. */
+    const uint16_t udp_total = udp_tr_len(ttl, probe_index);
     if (bufsz < (size_t)(20 + udp_total)) return 0;
     const uint16_t ip_total  = 20 + udp_total;
-    const uint16_t dst_port  = (uint16_t)(UDP_TR_BASE_DST_PORT + hop);
+    const uint16_t dst_port  = UDP_TR_DST_PORT;
 
     /* IP header (20 bytes) */
     struct ip *iph = (struct ip *)buf;
@@ -214,16 +242,13 @@ static uint32_t build_udpv4_probe(uint8_t *buf, size_t bufsz,
     uint16_t pi = htons(probe_index);
     memcpy(payload + 0, &ji, 2);
     memcpy(payload + 2, &pi, 2);
-    memset(payload + UDP_TR_PAYLOAD, 0, probe_index);
+    memset(payload + UDP_TR_PAYLOAD, 0, (size_t)(udp_total - 8 - UDP_TR_PAYLOAD));
 
     /*
-     * UDP checksum over pseudo-header + UDP header + payload.
-     * We use src=0 since we don't know the outgoing address here.
-     * On macOS with IP_HDRINCL the kernel does not recompute UDP checksum,
-     * so a zero-source checksum will be sent. For ICMP response matching
-     * we rely on the dst_port (33434+hop) and src_port (0x5053), not the
-     * checksum.  Setting checksum to 0 disables UDP checksum validation,
-     * which is permitted by RFC 768.
+     * UDP checksum: we don't know the outgoing address here (the kernel
+     * fills ip_src), so the checksum is left 0 = "not computed", which
+     * RFC 768 permits over IPv4. Replies are matched on the quoted ports
+     * and UDP length, not the checksum.
      */
     /* Leave checksum at 0 (disabled) */
 
@@ -233,10 +258,10 @@ static uint32_t build_udpv4_probe(uint8_t *buf, size_t bufsz,
 /*
  * Build an IPv6 UDP probe.
  * For IPv6 raw sockets (IPPROTO_UDP) without IP_HDRINCL, we send only the
- * UDP header + payload (12 bytes). The kernel adds the IPv6 header and
+ * UDP header + payload. The kernel adds the IPv6 header and
  * handles TTL via IPV6_UNICAST_HOPS (set in send_raw via the ttl parameter).
  *
- * Returns 12 on success, 0 on error.
+ * Returns udp_tr_len(hop, attempt) on success, 0 on error.
  */
 static uint32_t build_udpv6_probe(uint8_t *buf, size_t bufsz,
                                    int hop,
@@ -244,9 +269,9 @@ static uint32_t build_udpv6_probe(uint8_t *buf, size_t bufsz,
                                    uint16_t probe_index,
                                    uint16_t src_port)
 {
-    const uint16_t udp_total = (uint16_t)(8 + UDP_TR_PAYLOAD + probe_index);   /* attempt padding */
+    const uint16_t udp_total = udp_tr_len(hop, probe_index);   /* TTL + attempt padding */
     if (bufsz < udp_total) return 0;
-    const uint16_t dst_port  = (uint16_t)(UDP_TR_BASE_DST_PORT + hop);
+    const uint16_t dst_port  = UDP_TR_DST_PORT;
 
     uint16_t sp = htons(src_port);
     uint16_t dp = htons(dst_port);
@@ -264,7 +289,7 @@ static uint32_t build_udpv6_probe(uint8_t *buf, size_t bufsz,
     uint16_t pi = htons(probe_index);
     memcpy(buf + 8,  &ji, 2);
     memcpy(buf + 10, &pi, 2);
-    memset(buf + 12, 0, probe_index);
+    memset(buf + 12, 0, (size_t)(udp_total - 12));
 
     return udp_total;
 }
@@ -283,7 +308,7 @@ struct udp_parse_result {
     char     inner_dst[64];       /* original probe destination from the quoted header */
     uint16_t src_port;            /* from embedded inner UDP header */
     uint16_t dst_port;            /* from embedded inner UDP header */
-    uint16_t udp_len;             /* from embedded inner UDP header (attempt) */
+    uint16_t udp_len;             /* from embedded inner UDP header (TTL + attempt) */
     char     src_addr[64];        /* source address of the ICMP response */
 };
 
@@ -537,13 +562,13 @@ static uint64_t udp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now)
     struct udp_trace_job *job = (struct udp_trace_job *)t->owner;
     ps_module_ctx_t *ctx = job->ctx;
     struct udp_tr_state *st = job->st;
-    uint8_t  buf[64];
+    uint8_t  buf[20 + UDP_TR_MAX_UDP_LEN];
     uint32_t pkt_len;
     uint64_t sent = 0;
 
     if (job->af == AF_INET) {
         pkt_len = build_udpv4_probe(buf, sizeof(buf), (uint8_t)ttl,
-                                    (const struct sockaddr_in *)&job->dest_sa, ttl,
+                                    (const struct sockaddr_in *)&job->dest_sa,
                                     (uint16_t)job->job_index, (uint16_t)attempt, job->src_port);
         if (pkt_len == 0) { ps_warn("udp_traceroute: failed to build UDPv4 probe"); return 0; }
         ps_ctx_send_raw_ts(ctx, st->send_sock4, (uint8_t)ttl,
@@ -555,8 +580,8 @@ static uint64_t udp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now)
         ps_ctx_send_raw_ts(ctx, st->send_sock6, (uint8_t)ttl,
                            (const struct sockaddr *)&job->dest_sa, buf, pkt_len, &sent);
     }
-    ps_debug("udp_traceroute: sent ttl=%d attempt=%d for job '%s' (dst_port=%d)",
-             ttl, attempt, job->job_id, UDP_TR_BASE_DST_PORT + ttl);
+    ps_debug("udp_traceroute: sent ttl=%d attempt=%d for job '%s' (udp_len=%d)",
+             ttl, attempt, job->job_id, udp_tr_len(ttl, attempt));
     return sent;
 }
 
@@ -761,13 +786,12 @@ static void udp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
     if (pr.src_port < UDP_TR_SRC_PORT ||
         pr.src_port >= UDP_TR_SRC_PORT + UDP_TR_MAX_JOBS) return;
 
-    /* TTL from the destination port, attempt from the UDP length (unknown
-     * if a middlebox rewrote it). */
-    if (pr.dst_port <= UDP_TR_BASE_DST_PORT) return;
-    const int ttl = pr.dst_port - UDP_TR_BASE_DST_PORT;
-    int attempt = -1;
-    if (pr.udp_len >= 8 + UDP_TR_PAYLOAD && pr.udp_len < 8 + UDP_TR_PAYLOAD + PS_TR_MAX_ATTEMPTS)
-        attempt = pr.udp_len - 8 - UDP_TR_PAYLOAD;
+    /* TTL and attempt from the quoted UDP length. A quote we cannot decode
+     * is dropped rather than guessed at: every probe of the trace has the
+     * same ports, so nothing else says which TTL it answers. */
+    if (pr.dst_port != UDP_TR_DST_PORT) return;
+    int ttl = 0, attempt = -1;
+    if (!udp_tr_decode(pr.udp_len, &ttl, &attempt)) return;
 
     const uint64_t now = ps_tr_now();
     const uint64_t rx  = ts_usec ? ts_usec : now;
