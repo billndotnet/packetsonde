@@ -38,6 +38,7 @@
 #include <netdb.h>
 #include <unistd.h>
 
+#include "tcp_reply_capture.h"
 #include "packetsonde/module_api.h"
 #include "json.h"
 #include "log.h"
@@ -94,6 +95,7 @@ struct probe_job {
 };
 
 struct tcp_probe_state {
+    struct ps_tcpcap cap;   /* SYN-ACK / RST from a capture (macOS / BSD): tcp_reply_capture.h */
     int tcp_sock4;    /* raw TCP socket for sending SYN probes */
     int icmp_sock4;   /* raw ICMP socket for receiving ICMP errors */
     struct probe_job jobs[TCP_PROBE_MAX_JOBS];
@@ -527,6 +529,7 @@ static int probe_init(ps_module_ctx_t *ctx)
 
 static void probe_shutdown(ps_module_ctx_t *ctx)
 {
+    if (ctx->userdata) ps_tcpcap_close(ctx, &((struct tcp_probe_state *)ctx->userdata)->cap);
     free(ctx->userdata);
     ctx->userdata = NULL;
     ps_info("tcp_probe: shutdown");
@@ -581,6 +584,12 @@ static int probe_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     strncpy(pj->destination, job->destination, sizeof(pj->destination) - 1);
     pj->tcp_port = job->tcp_port > 0 ? job->tcp_port : 80;
 
+    /* Where the raw socket gets no inbound TCP, the reply is read from a
+     * capture on the outgoing interface (opened once per interface). */
+    ps_tcpcap_open_for_src(ctx, &st->cap, "tcp_probe",
+                           tcp_probe_learn_src4(&pj->dest_sa, (uint16_t)pj->tcp_port),
+                           TCP_PROBE_BASE_SRC_PORT, TCP_PROBE_BASE_SRC_PORT + TCP_PROBE_MAX_JOBS - 1);
+
     /* Build and send the SYN probe */
     uint16_t src_port = (uint16_t)(TCP_PROBE_BASE_SRC_PORT + pj->slot_index);
     uint8_t  pkt[40];
@@ -609,6 +618,44 @@ static int probe_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     return 0;
 }
 
+/* A TCP segment (starting at its IPv4 header) that may answer a probe:
+ * SYN-ACK = open, RST = closed. */
+static void probe_handle_tcp(ps_module_ctx_t *ctx, struct tcp_probe_state *st,
+                             const uint8_t *pkt, uint32_t len)
+{
+    int is_rst = 0;
+    char src_addr[64];
+    uint16_t matched_src_port = parse_tcp_response_v4(pkt, len, &is_rst,
+                                                        src_addr,
+                                                        sizeof(src_addr));
+    if (!matched_src_port) return;
+
+    /* Check if it's in our probe src port range */
+    if (matched_src_port < TCP_PROBE_BASE_SRC_PORT ||
+        matched_src_port >= TCP_PROBE_BASE_SRC_PORT + TCP_PROBE_MAX_JOBS)
+        return;
+
+    struct probe_job *pj = find_job_by_src_port(st, matched_src_port);
+    if (!pj) return;
+
+    /* Send RST to tear down half-open connection on the remote */
+    /* (best-effort; we don't track the ack number here) */
+
+    complete_job(ctx, pj, is_rst ? "closed" : "open");
+}
+
+/* A frame from one of our captures (see tcp_reply_capture.h). */
+static void probe_on_packet(ps_module_ctx_t *ctx, const uint8_t *pkt,
+                            uint32_t len, uint64_t ts_usec, int handle_id)
+{
+    struct tcp_probe_state *st = (struct tcp_probe_state *)ctx->userdata;
+    if (!st) return;
+    (void)ts_usec;
+    uint32_t ip_len = 0;
+    const uint8_t *ip = ps_tcpcap_ipv4(&st->cap, handle_id, pkt, len, &ip_len);
+    if (ip) probe_handle_tcp(ctx, st, ip, ip_len);
+}
+
 static void probe_on_response(ps_module_ctx_t *ctx,
                                const uint8_t *pkt,
                                uint32_t len,
@@ -622,25 +669,7 @@ static void probe_on_response(ps_module_ctx_t *ctx,
 
     if (socket_id == st->tcp_sock4) {
         /* TCP response — could be SYN-ACK or RST */
-        int is_rst = 0;
-        char src_addr[64];
-        uint16_t matched_src_port = parse_tcp_response_v4(pkt, len, &is_rst,
-                                                            src_addr,
-                                                            sizeof(src_addr));
-        if (!matched_src_port) return;
-
-        /* Check if it's in our probe src port range */
-        if (matched_src_port < TCP_PROBE_BASE_SRC_PORT ||
-            matched_src_port >= TCP_PROBE_BASE_SRC_PORT + TCP_PROBE_MAX_JOBS)
-            return;
-
-        struct probe_job *pj = find_job_by_src_port(st, matched_src_port);
-        if (!pj) return;
-
-        /* Send RST to tear down half-open connection on the remote */
-        /* (best-effort; we don't track the ack number here) */
-
-        complete_job(ctx, pj, is_rst ? "closed" : "open");
+        probe_handle_tcp(ctx, st, pkt, len);
         return;
     }
 
@@ -689,11 +718,11 @@ const ps_module_t ps_tcp_probe_module = {
     .name        = "tcp_probe",
     .description = "TCP SYN scan with banner grab",
     .version     = "1.0",
-    .flags       = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW,
+    .flags       = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW | PS_MOD_NEEDS_PCAP,
 
     .init        = probe_init,
     .shutdown    = probe_shutdown,
-    .on_packet   = NULL,
+    .on_packet   = probe_on_packet,
     .on_job      = probe_on_job,
     .on_response = probe_on_response,
     .tick        = probe_tick,

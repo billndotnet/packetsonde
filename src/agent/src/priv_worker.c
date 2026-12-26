@@ -40,7 +40,11 @@
 struct pcap_slot {
     pcap_t *handle;
     int     active;
+    int     backlog;   /* the last drain stopped at its bound: packets may still sit in
+                        * libpcap's buffer, where poll() cannot see them */
 };
+/* Packets taken from one capture per wake-up. */
+#define PS_PCAP_DRAIN_MAX 64
 static struct pcap_slot g_pcap[PS_MAX_PCAP_HANDLES];
 #endif
 
@@ -287,8 +291,9 @@ static void handle_open_pcap(uint16_t handle_id,
     /* Set non-blocking */
     pcap_setnonblock(ph, 1, errbuf);
 
-    g_pcap[slot].handle = ph;
-    g_pcap[slot].active = 1;
+    g_pcap[slot].handle  = ph;
+    g_pcap[slot].active  = 1;
+    g_pcap[slot].backlog = 0;
 
     ps_info("priv_worker: opened pcap handle %d on %s", slot, iface);
     send_response(PS_OP_OPEN_PCAP, PS_STATUS_OK, (uint16_t)slot, NULL, 0);
@@ -687,7 +692,12 @@ static int run_loop(void)
             nfds++;
         }
 
-        int r = poll(fds, (nfds_t)nfds, 10); /* 10ms timeout */
+        int poll_ms = 10;
+#ifdef HAVE_PCAP
+        for (int i = 0; i < PS_MAX_PCAP_HANDLES; i++)
+            if (g_pcap[i].active && g_pcap[i].backlog) poll_ms = 0;   /* buffered packets wait */
+#endif
+        int r = poll(fds, (nfds_t)nfds, poll_ms);
         if (r < 0) {
             if (errno == EINTR) continue;
             ps_error("priv_worker: poll failed: %s", strerror(errno));
@@ -754,11 +764,20 @@ static int run_loop(void)
             int pfd = pcap_get_selectable_fd(g_pcap[i].handle);
             if (pfd < 0) { pcap_poll_idx++; continue; }
 
-            if (pcap_poll_idx < nfds && (fds[pcap_poll_idx].revents & POLLIN)) {
-                struct pcap_pkthdr *pkthdr;
-                const u_char *pktdata;
-                int res = pcap_next_ex(g_pcap[i].handle, &pkthdr, &pktdata);
-                if (res == 1 && pkthdr && pktdata) {
+            /* One read of the capture device returns every packet buffered
+             * so far; libpcap hands them out one per call and keeps the rest
+             * in its own buffer, which poll() does not report. So drain: take
+             * packets until there are none (bounded; a capture that hit the
+             * bound is read again at once, readable or not). Taking only one
+             * per wake-up left the others waiting for the next packet to
+             * arrive -- for good on a quiet, narrowly filtered capture. */
+            if ((pcap_poll_idx < nfds && (fds[pcap_poll_idx].revents & POLLIN)) || g_pcap[i].backlog) {
+                int taken = 0;
+                for (; taken < PS_PCAP_DRAIN_MAX; taken++) {
+                    struct pcap_pkthdr *pkthdr;
+                    const u_char *pktdata;
+                    int res = pcap_next_ex(g_pcap[i].handle, &pkthdr, &pktdata);
+                    if (res != 1 || !pkthdr || !pktdata) break;
                     uint64_t ts_usec = (uint64_t)pkthdr->ts.tv_sec * 1000000ULL
                                      + (uint64_t)pkthdr->ts.tv_usec;
                     size_t n = ps_priv_encode_packet_data(pkt_buf, sizeof(pkt_buf),
@@ -769,6 +788,7 @@ static int run_loop(void)
                         if (send_data_frame(pkt_buf, n) < 0) return -1;
                     }
                 }
+                g_pcap[i].backlog = (taken == PS_PCAP_DRAIN_MAX);
             }
             pcap_poll_idx++;
         }

@@ -130,6 +130,29 @@ static void test_passive_list_json(void)
     printf("  PASS: passive list json bounded\n");
 }
 
+/* Captured packets go to passive modules and to active modules that asked
+ * for a capture (PS_MOD_NEEDS_PCAP), not to other active modules. */
+static int pkt_seen[3];
+static void pk0(struct ps_module_ctx *c, const uint8_t *p, uint32_t n, uint64_t t, int h) { (void)c; (void)p; (void)n; (void)t; (void)h; pkt_seen[0]++; }
+static void pk1(struct ps_module_ctx *c, const uint8_t *p, uint32_t n, uint64_t t, int h) { (void)c; (void)p; (void)n; (void)t; (void)h; pkt_seen[1]++; }
+static void pk2(struct ps_module_ctx *c, const uint8_t *p, uint32_t n, uint64_t t, int h) { (void)c; (void)p; (void)n; (void)t; (void)h; pkt_seen[2]++; }
+static void test_dispatch_packet_flags(void)
+{
+    static ps_module_t passive = { .name = "p", .flags = PS_MOD_PASSIVE | PS_MOD_NEEDS_PCAP, .on_packet = pk0 };
+    static ps_module_t active_pcap = { .name = "ap", .flags = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW | PS_MOD_NEEDS_PCAP, .on_packet = pk1 };
+    static ps_module_t active_only = { .name = "a", .flags = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW, .on_packet = pk2 };
+    struct ps_module_registry reg;
+    ps_module_registry_init(&reg);
+    ps_module_registry_add(&reg, &passive);
+    ps_module_registry_add(&reg, &active_pcap);
+    ps_module_registry_add(&reg, &active_only);
+    ps_module_registry_init_all(&reg);
+    uint8_t pkt[4] = {0};
+    ps_module_registry_dispatch_packet(&reg, pkt, sizeof pkt, 1, 7);
+    assert(pkt_seen[0] == 1 && pkt_seen[1] == 1 && pkt_seen[2] == 0);
+    printf("  PASS: captured packets reach passive and pcap-using active modules\n");
+}
+
 int main(void)
 {
     printf("test_module_registry:\n");
@@ -137,6 +160,7 @@ int main(void)
     test_lifecycle();
     test_tick_all();
     test_passive_list_json();
+    test_dispatch_packet_flags();
     printf("All tests passed.\n");
     return 0;
 }
