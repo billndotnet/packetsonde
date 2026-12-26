@@ -17,6 +17,7 @@ struct ps_job {
     int      max_hops;
     int      tcp_port;
     uint8_t  af;
+    int      hop_wait_ms;   /* total wait for an unanswered TTL across its attempts; 0 = default (3.1 s) */
 };
 
 typedef struct ps_module ps_module_t;

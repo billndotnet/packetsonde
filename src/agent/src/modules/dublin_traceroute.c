@@ -109,6 +109,7 @@ struct dublin_trace_job {
     int      consec_dead_hops;  /* consecutive hops where no flow replied (early-stop when >= MAX_DEAD_GAP) */
     uint64_t probe_sent_usec;   /* send time of the current attempt */
     int      probe_attempt;     /* 0-based attempt of the probe in flight */
+    uint64_t hop_wait_usec;     /* per-request hop wait (ps_tr_hop_attempt_timeout_usec); 0 = default */
     int      send_pending;      /* the next probe is held back by low-TTL pacing */
     uint64_t send_due;          /* ... since this time */
     int      silent_run;        /* consecutive hops where no flow replied (bounds retries) */
@@ -883,6 +884,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     strncpy(tj->destination, job->destination, sizeof(tj->destination) - 1);
     tj->max_hops   = job->max_hops > 0 ? job->max_hops : DUBLIN_DEFAULT_HOPS;
     if (tj->max_hops > DUBLIN_MAX_HOPS) tj->max_hops = DUBLIN_MAX_HOPS;
+    tj->hop_wait_usec = job->hop_wait_ms > 0 ? (uint64_t)job->hop_wait_ms * 1000ULL : 0;
     tj->job_index  = (int)(tj - st->jobs);
     tj->cur_hop    = 1;
     tj->cur_flow   = 0;
@@ -993,7 +995,7 @@ static void dublin_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
         if (tj->probe_sent_usec == 0) continue;
 
         if (now_usec < tj->probe_sent_usec ||
-            (now_usec - tj->probe_sent_usec) < ps_tr_attempt_timeout_usec(tj->probe_attempt))
+            (now_usec - tj->probe_sent_usec) < ps_tr_hop_attempt_timeout_usec(tj->hop_wait_usec, tj->probe_attempt))
             continue;
 
         /* Retry a silent probe while the path is not dark (fewer than

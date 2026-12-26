@@ -757,6 +757,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
             tj->af == AF_INET ? "IPv4" : "IPv6");
 
     ps_tr_start(&tj->tr, &udp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
+    ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
     udp_tr_reap(tj, ps_tr_now());
     return 0;
 }

@@ -101,6 +101,7 @@ struct ps_tr {
     uint64_t launch_due;            /* earliest send time of the next new TTL (stagger) */
     int      rtt_seen;              /* a reply with a usable RTT has come in */
     uint64_t rtt_max_usec;          /* slowest RTT seen so far (drives the timeouts) */
+    uint64_t hop_wait_usec;         /* total wait for an unanswered TTL (ps_tr_set_hop_wait); 0 = default */
     int      any_reply_seen;
     int      consec_dead_hops;      /* published silent hops since the last reply (after any_reply_seen) */
     int      reached;
@@ -122,6 +123,16 @@ uint64_t ps_tr_now(void);
  * jobs' first probes. */
 int  ps_tr_pace_take(int af, int ttl, uint64_t due, uint64_t now);
 void ps_tr_pace_reset(void);   /* tests */
+
+/* Per-request hop wait: the total wait for an unanswered TTL across its
+ * attempts. The default 0.8 / 0.8 / 1.5 s schedule (3.1 s) scales to it;
+ * 0 = default; clamped to PS_TR_HOP_WAIT_MIN_MS..PS_TR_HOP_WAIT_MAX_MS. */
+#define PS_TR_HOP_WAIT_MIN_MS   500
+#define PS_TR_HOP_WAIT_MAX_MS   10000
+void     ps_tr_set_hop_wait(struct ps_tr *t, int hop_wait_ms);
+uint64_t ps_tr_hop_attempt_timeout_usec(uint64_t hop_wait_usec, int attempt);
+/* Timeout of attempt n of this trace (the hop wait, then RTT-based once the path has answered). */
+uint64_t ps_tr_timeout_usec(const struct ps_tr *t, int attempt);
 
 /* Fixed (longest) timeout of attempt n (0-based). */
 uint64_t ps_tr_attempt_timeout_usec(int attempt);
