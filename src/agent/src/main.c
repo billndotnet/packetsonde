@@ -447,6 +447,13 @@ static void on_ipc_frame(int client_fd, const char *channel,
             job.max_hops = 30;
         }
 
+        /* Optional: total wait for an unanswered TTL (ms); 0/absent keeps the default schedule. */
+        if ((p = strstr(payload, "\"hop_wait_ms\"")) != NULL) {
+            int v = 0;
+            if (sscanf(p, "\"hop_wait_ms\" : %d", &v) != 1) sscanf(p, "\"hop_wait_ms\":%d", &v);
+            job.hop_wait_ms = v > 0 ? v : 0;
+        }
+
         if ((p = strstr(payload, "\"tcp_port\"")) != NULL) {
             sscanf(p, "\"tcp_port\" : %d", &job.tcp_port);
             if (!job.tcp_port) sscanf(p, "\"tcp_port\":%d", &job.tcp_port);

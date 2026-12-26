@@ -4,6 +4,9 @@ All notable changes to packetsonde. Format roughly follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Added — per-request hop wait for traceroutes
+- **`hop_wait_ms` on `traceroute.request`** (optional): the total wait for an unanswered TTL across its attempts. The default 0.8 s / 0.8 s / 1.5 s schedule (3.1 s) scales to it, so 1550 gives 0.4 s / 0.4 s / 0.75 s; values clamp to 500-10000 ms, and 0 or absent keeps the default. It applies to ICMP / Paris, UDP and TCP (through the shared engine; the RTT-based waits stay capped by the scaled values) and to Dublin. N3 sends it from its "Unanswered hop wait" setting.
+
 ### Fixed — config traps on first start
 - **Config values may be quoted and carry inline comments.** The `.toml` / `.conf` parser now drops a trailing comment (`#` or `;` after whitespace, outside quotes) and one pair of surrounding quotes. Before, `url = ""   # e.g. https://...` read as a non-empty URL (the agent tried to enroll against it) and quoted values broke keys read directly (`[network] listen`, `[agent] socket`, `socket_user`, `[modules]` booleans). A `#` inside a word (`http://h/p#frag`) or inside quotes is kept.
 - **`packaging/packetsonded.toml`:** the `[central]` block is commented out (with its comments on their own lines, safe for older agents too); `packetsonde_bin` is no longer set to `/usr/local/bin/packetsonde`, which is wrong for the .deb (`/usr/bin`) and broke `--via` and `sweep.request`: the default, `packetsonde` from PATH, finds both.

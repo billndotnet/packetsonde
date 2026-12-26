@@ -842,6 +842,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
             is_paris ? " [PARIS]" : "");
 
     ps_tr_start(&tj->tr, &icmp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
+    ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
     return 0;
 }
 

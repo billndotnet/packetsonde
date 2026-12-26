@@ -168,6 +168,33 @@ static struct ps_job make_job(const char *id, const char *dst, const char *metho
     return j;
 }
 
+/* hop_wait_ms (per request): the total wait for an unanswered TTL. The
+ * 0.8 / 0.8 / 1.5 s attempt schedule scales to it; 0 keeps the default;
+ * values clamp to 500..10000 ms. */
+static void test_hop_wait_scales_timeouts(void)
+{
+    printf("test_hop_wait_scales_timeouts:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    CHECK(tr_init(&ctx) == 0, "hopwait: init");
+    struct icmp_tr_state *st = ctx.userdata;
+
+    struct ps_job d = make_job("D", "192.0.2.10", "paris");
+    struct ps_job h = make_job("H", "192.0.2.11", "paris"); h.hop_wait_ms = 1550;
+    struct ps_job big = make_job("X", "192.0.2.12", "paris"); big.hop_wait_ms = 60000;
+    CHECK(tr_on_job(&ctx, &d) == 0 && tr_on_job(&ctx, &h) == 0 && tr_on_job(&ctx, &big) == 0, "hopwait: jobs start");
+    struct trace_job *jd = job_by_id(st, "D"), *jh = job_by_id(st, "H"), *jx = job_by_id(st, "X");
+    CHECK(jd && jh && jx, "hopwait: jobs active");
+    CHECK(ps_tr_timeout_usec(&jd->tr, 0) == 800000ULL && ps_tr_timeout_usec(&jd->tr, 2) == 1500000ULL,
+          "hopwait: no hop_wait_ms keeps 0.8 / 1.5 s");
+    CHECK(ps_tr_timeout_usec(&jh->tr, 0) == 400000ULL && ps_tr_timeout_usec(&jh->tr, 2) == 750000ULL,
+          "hopwait: 1550 ms halves every attempt");
+    CHECK(ps_tr_timeout_usec(&jx->tr, 0) + ps_tr_timeout_usec(&jx->tr, 1) + ps_tr_timeout_usec(&jx->tr, 2) <= 10000000ULL &&
+          ps_tr_timeout_usec(&jx->tr, 2) > 4000000ULL, "hopwait: clamps at 10 s total");
+    CHECK(ps_tr_hop_attempt_timeout_usec(310000ULL * 10, 1) == 800000ULL && ps_tr_hop_attempt_timeout_usec(0, 2) == 1500000ULL &&
+          ps_tr_hop_attempt_timeout_usec(100000ULL, 0) == ps_tr_hop_attempt_timeout_usec(500000ULL, 0),
+          "hopwait: helper scales, defaults on 0, clamps at 500 ms");
+}
+
 /* Review H8: two concurrent Paris jobs to one destination must not share an
  * ICMP id, and each must receive its own replies. */
 static void test_paris_same_destination_concurrent(void)
@@ -980,6 +1007,7 @@ int main(void)
     test_foreign_icmp_ignored();
     test_truncated_packets();
     test_paris_same_destination_concurrent();
+    test_hop_wait_scales_timeouts();
     test_unreachable_ends_trace();
     test_ipv6_hop_address();
     test_retry_silent_ttls_only();

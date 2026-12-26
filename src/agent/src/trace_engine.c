@@ -79,9 +79,29 @@ uint64_t ps_tr_attempt_timeout_usec(int attempt)
  * kept between half the fixed timeout and the fixed timeout. A reply that
  * comes in after its attempt timed out is still used (the TTL is being
  * retried, or it is corrected), so a short timeout costs a probe, not a hop. */
-static uint64_t timeout_usec(const struct ps_tr *t, int attempt)
+static uint64_t timeout_usec(const struct ps_tr *t, int attempt);
+
+uint64_t ps_tr_hop_attempt_timeout_usec(uint64_t hop_wait_usec, int attempt)
 {
     const uint64_t fixed = ps_tr_attempt_timeout_usec(attempt);
+    if (hop_wait_usec == 0) return fixed;
+    if (hop_wait_usec < PS_TR_HOP_WAIT_MIN_MS * 1000ULL) hop_wait_usec = PS_TR_HOP_WAIT_MIN_MS * 1000ULL;
+    if (hop_wait_usec > PS_TR_HOP_WAIT_MAX_MS * 1000ULL) hop_wait_usec = PS_TR_HOP_WAIT_MAX_MS * 1000ULL;
+    uint64_t total = 0;
+    for (int i = 0; i < PS_TR_MAX_ATTEMPTS; i++) total += k_attempt_timeout_usec[i];
+    return fixed * hop_wait_usec / total;
+}
+
+void ps_tr_set_hop_wait(struct ps_tr *t, int hop_wait_ms)
+{
+    t->hop_wait_usec = hop_wait_ms > 0 ? (uint64_t)hop_wait_ms * 1000ULL : 0;
+}
+
+uint64_t ps_tr_timeout_usec(const struct ps_tr *t, int attempt) { return timeout_usec(t, attempt); }
+
+static uint64_t timeout_usec(const struct ps_tr *t, int attempt)
+{
+    const uint64_t fixed = ps_tr_hop_attempt_timeout_usec(t->hop_wait_usec, attempt);
     if (!t->rtt_seen) return fixed;
     uint64_t w = 3 * t->rtt_max_usec + 100 * 1000ULL;
     if (w < fixed / 2) w = fixed / 2;
