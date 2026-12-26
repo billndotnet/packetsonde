@@ -93,7 +93,9 @@ void ps_module_registry_dispatch_packet(struct ps_module_registry *reg,
     for (int i = 0; i < reg->count; i++) {
         struct ps_module_instance *inst = &reg->instances[i];
         if (!inst->enabled) continue;
-        if (!(inst->module->flags & PS_MOD_PASSIVE)) continue;
+        /* Passive listeners, and active modules that opened a capture of
+         * their own (each on_packet checks the handle it is given). */
+        if (!(inst->module->flags & (PS_MOD_PASSIVE | PS_MOD_NEEDS_PCAP))) continue;
         if (!inst->module->on_packet) continue;
 
         inst->module->on_packet(&inst->ctx, pkt, len, ts_usec, handle_id);

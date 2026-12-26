@@ -5,10 +5,12 @@
  * ICMP Time Exceeded. The destination returns TCP SYN-ACK (or RST) → reached.
  *
  * Probe identification:
- *   Source port = derived from (destination, port): stable across re-traces
- *                 so ECMP keeps choosing the same path; bumped on collision
- *                 with another live trace. Range TCP_TR_SRC_PORT_LO..HI.
+ *   Source port = one per probe, taken in rotation from
+ *                 TCP_TR_SRC_PORT_LO..HI; the port names the trace, TTL and
+ *                 attempt. Every SYN is its own flow on purpose: see
+ *                 tcp_tr_port_take().
  *   TCP sequence number = (attempt << 8) | TTL; a SYN-ACK / RST acks seq + 1.
+ *                 Checked against the port's record.
  *
  * TTL scheduling, retries, the dead gap and late-reply corrections are the
  * shared trace engine's (trace_engine.h).
@@ -39,6 +41,8 @@
 #include "log.h"
 #include "platform/platform.h"
 #include "trace_engine.h"
+#include "priv_protocol.h"   /* ps_priv_wall_to_mono */
+#include "tcp_reply_capture.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -48,7 +52,7 @@
 /* Source ports: below the Linux (32768) and macOS (49152) ephemeral ranges
  * and clear of tcp_probe's 0x5070.. range (the old 0x5053 + slot overlapped it). */
 #define TCP_TR_SRC_PORT_LO    0x6000
-#define TCP_TR_SRC_PORT_SPAN  1024
+#define TCP_TR_SRC_PORT_SPAN  4096
 #define TCP_TR_SRC_PORT_HI    (TCP_TR_SRC_PORT_LO + TCP_TR_SRC_PORT_SPAN - 1)
 #define TCP_TR_DEFAULT_PORT   443
 #define TCP_TR_DEFAULT_HOPS   30
@@ -82,14 +86,25 @@ struct tcp_trace_job {
     struct sockaddr_storage dest_sa;
     socklen_t               dest_sa_len;
 
-    uint16_t src_port;               /* stable per (destination, port) */
+    uint32_t serial;                 /* names this trace in the port table (never 0) */
     struct in_addr src4;             /* our source address toward dest (0 = unknown) */
     ps_module_ctx_t     *ctx;
     struct tcp_tr_state *st;
     struct ps_tr tr;
 };
 
+/* Who a source port was last used for. */
+struct tcp_tr_port {
+    uint32_t serial;            /* trace (tcp_trace_job.serial); 0 = never used */
+    uint8_t  ttl, attempt;
+};
+
 struct tcp_tr_state {
+    struct tcp_tr_port ports[TCP_TR_SRC_PORT_SPAN];
+    uint32_t       next_port;   /* rotation cursor into ports[] */
+    uint32_t       next_serial;
+    struct ps_tcpcap cap;       /* destination replies from a capture (macOS / BSD):
+                                 * see tcp_reply_capture.h */
     int            tcp_sock4;   /* TCP raw socket for IPv4 sending, -1 if unavailable */
     int            tcp_sock6;   /* TCP raw socket for IPv6 sending, -1 if unavailable */
     int            icmp_sock4;  /* ICMP raw socket for IPv4 receiving */
@@ -497,6 +512,16 @@ static int tcp_tr_learn_src4(const struct sockaddr_in *dst, uint16_t port,
 }
 
 /* ------------------------------------------------------------------ */
+/* Destination replies from a capture                                   */
+/* ------------------------------------------------------------------ */
+
+/* The capture handle for `iface` (opened on first use), or -1. */
+static int tcp_tr_capture_for(ps_module_ctx_t *ctx, struct tcp_tr_state *st, const char *iface)
+{
+    return ps_tcpcap_for(ctx, &st->cap, "tcp_traceroute", iface, TCP_TR_SRC_PORT_LO, TCP_TR_SRC_PORT_HI);
+}
+
+/* ------------------------------------------------------------------ */
 /* Job management                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -512,33 +537,45 @@ static struct tcp_trace_job *tcp_find_free_job(struct tcp_tr_state *st)
     return linger;
 }
 
-/* Stable source port for (destination, port): FNV-1a hash into the range,
- * then the next port no other live trace uses. A re-trace of the same
- * target keeps its 5-tuple, so per-flow ECMP keeps choosing the same path. */
-static uint16_t tcp_tr_flow_port(const struct tcp_tr_state *st, const struct tcp_trace_job *self,
-                                 const char *dest, int port)
+/* A source port for one probe: the next in rotation, recorded as belonging
+ * to (trace, ttl, attempt).
+ *
+ * Every SYN gets its own port, so every SYN is its own flow. Sending a
+ * trace's SYNs on one flow (same ports, a different sequence number per
+ * probe) keeps per-flow load balancers on one path, but it does not survive
+ * the stateful devices most traces start behind: a NAT or firewall tracks the
+ * 4-tuple as one connection, and after the first SYN, the first ICMP error or
+ * the first reset on it, it drops the later SYNs or their replies -- seen
+ * live as "two hops, then silence" on every other trace, and as a
+ * destination credited to the wrong TTL. A SYN on a fresh 4-tuple is an
+ * ordinary connection attempt and passes. The rotation keeps a port out of
+ * use for as long as possible (4096 ports is ~80 traces), because such a
+ * device goes on blocking a 4-tuple for a minute or more. */
+static uint16_t tcp_tr_port_take(struct tcp_tr_state *st, const struct tcp_trace_job *job,
+                                 int ttl, int attempt)
 {
-    uint32_t h = 2166136261u;
-    for (const char *c = dest; *c; c++) { h ^= (uint8_t)*c; h *= 16777619u; }
-    h ^= (uint32_t)port & 0xFF;  h *= 16777619u;
-    h ^= (uint32_t)port >> 8;    h *= 16777619u;
-    for (int k = 0; k < TCP_TR_SRC_PORT_SPAN; k++) {
-        uint16_t cand = (uint16_t)(TCP_TR_SRC_PORT_LO + (h + (uint32_t)k) % TCP_TR_SRC_PORT_SPAN);
-        int used = 0;
-        for (int i = 0; i < TCP_TR_MAX_JOBS && !used; i++) {
-            const struct tcp_trace_job *o = &st->jobs[i];
-            if (o != self && (o->active || o->lingering) && o->src_port == cand) used = 1;
-        }
-        if (!used) return cand;
-    }
-    return TCP_TR_SRC_PORT_LO;   /* unreachable: more ports than job slots */
+    uint32_t i = st->next_port++ % TCP_TR_SRC_PORT_SPAN;
+    st->ports[i].serial  = job->serial;
+    st->ports[i].ttl     = (uint8_t)ttl;
+    st->ports[i].attempt = (uint8_t)attempt;
+    return (uint16_t)(TCP_TR_SRC_PORT_LO + i);
 }
 
-static struct tcp_trace_job *tcp_job_by_port(struct tcp_tr_state *st, uint16_t port)
+/* The live (or lingering) trace a source port was last used for, with the
+ * probe's TTL and attempt; NULL for a port that is not ours or whose trace
+ * is gone. */
+static struct tcp_trace_job *tcp_tr_port_owner(struct tcp_tr_state *st, uint16_t port,
+                                               int *ttl, int *attempt)
 {
+    if (port < TCP_TR_SRC_PORT_LO || port > TCP_TR_SRC_PORT_HI) return NULL;
+    const struct tcp_tr_port *e = &st->ports[port - TCP_TR_SRC_PORT_LO];
+    if (e->serial == 0) return NULL;
     for (int i = 0; i < TCP_TR_MAX_JOBS; i++) {
         struct tcp_trace_job *j = &st->jobs[i];
-        if ((j->active || j->lingering) && j->src_port == port) return j;
+        if ((j->active || j->lingering) && j->serial == e->serial) {
+            *ttl = e->ttl; *attempt = e->attempt;
+            return j;
+        }
     }
     return NULL;
 }
@@ -551,15 +588,16 @@ static uint64_t tcp_tr_send(struct ps_tr *t, int ttl, int attempt, uint64_t now)
     uint8_t  buf[64];
     uint64_t sent = 0;
     if (job->af != AF_INET) return 0;   /* IPv6 TCP traceroute: not implemented */
+    const uint16_t src_port = tcp_tr_port_take(job->st, job, ttl, attempt);
     uint32_t pkt_len = build_tcpv4_probe(buf, sizeof(buf), (uint8_t)ttl,
                                          (const struct sockaddr_in *)&job->dest_sa,
-                                         &job->src4, job->src_port, (uint16_t)job->tcp_port,
+                                         &job->src4, src_port, (uint16_t)job->tcp_port,
                                          ((uint32_t)attempt << 8) | (uint32_t)ttl);
     if (pkt_len == 0) { ps_warn("tcp_traceroute: failed to build TCPv4 probe"); return 0; }
     ps_ctx_send_raw_ts(job->ctx, job->st->tcp_sock4, (uint8_t)ttl,
                        (const struct sockaddr *)&job->dest_sa, buf, pkt_len, &sent);
     ps_debug("tcp_traceroute: sent ttl=%d attempt=%d for job '%s' (src_port=%u)",
-             ttl, attempt, job->job_id, job->src_port);
+             ttl, attempt, job->job_id, src_port);
     return sent;
 }
 
@@ -602,6 +640,9 @@ static int tcp_tr_init(ps_module_ctx_t *ctx)
         return -1;
     }
 
+    /* Start the rotation somewhere new each run: a restarted agent must not
+     * go straight back to the ports it used a minute ago. */
+    st->next_port  = (uint32_t)(ps_platform_wall_usec() ^ ((uint64_t)getpid() << 7)) % TCP_TR_SRC_PORT_SPAN;
     st->tcp_sock4  = -1;
     st->tcp_sock6  = -1;
     st->icmp_sock4 = -1;
@@ -644,6 +685,8 @@ static int tcp_tr_init(ps_module_ctx_t *ctx)
 
 static void tcp_tr_shutdown(ps_module_ctx_t *ctx)
 {
+    struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
+    if (st) ps_tcpcap_close(ctx, &st->cap);
     free(ctx->userdata);
     ctx->userdata = NULL;
     ps_info("tcp_traceroute: shutdown");
@@ -723,9 +766,13 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
         ps_warn("tcp_traceroute: could not learn source address toward %s; "
                 "SYN checksum will be wrong and the destination may not answer",
                 tj->dest_addr_str);
+    else
+        ps_tcpcap_open_for_src(ctx, &st->cap, "tcp_traceroute", tj->src4.s_addr,
+                               TCP_TR_SRC_PORT_LO, TCP_TR_SRC_PORT_HI);
     tj->ctx      = ctx;
     tj->st       = st;
-    tj->src_port = tcp_tr_flow_port(st, tj, tj->dest_addr_str, tj->tcp_port);
+    if (++st->next_serial == 0) st->next_serial = 1;
+    tj->serial   = st->next_serial;
     tj->active   = 1;
 
     ps_info("tcp_traceroute: starting job '%s' -> '%s' (%s) max_hops=%d tcp_port=%d af=%s",
@@ -738,39 +785,35 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
     return 0;
 }
 
-static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
-                                uint32_t len, uint64_t ts_usec, int socket_id)
+/* One reply packet (starting at its IPv4 header): an ICMP error quoting our
+ * SYN (from_tcp = 0) or a TCP segment from the destination (from_tcp = 1). */
+static void tcp_tr_handle_reply(struct tcp_tr_state *st, const uint8_t *pkt, uint32_t len,
+                                int from_tcp, uint64_t rx, uint64_t now)
 {
-    struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
-    if (!st) return;
-    const uint64_t now = ps_tr_now();
-    const uint64_t rx  = ts_usec ? ts_usec : now;
-
     struct tcp_parse_result pr;
     uint32_t seq;
     enum ps_tr_kind kind;
-    if (socket_id == st->icmp_sock4) {
+    if (!from_tcp) {
         /* ICMP error quoting our SYN: TTL and attempt from its sequence. */
         pr = parse_icmp_time_exceeded_v4(pkt, len);
         if (!pr.valid) return;
         seq  = pr.hop_seq;
         kind = pr.is_unreach ? PS_TR_KIND_UNREACH : PS_TR_KIND_TIME_EXCEEDED;
-    } else if (socket_id == st->tcp_sock4) {
+    } else {
         /* SYN-ACK / RST from the destination acknowledging seq + 1. Any
          * other RST/SYN-ACK to our ports is ignored. */
         pr = parse_tcp_reply_v4(pkt, len);
         if (!pr.valid || !pr.has_ack) return;
         seq  = pr.ack - 1u;
         kind = PS_TR_KIND_DEST;
-    } else {
-        return;   /* not ours */
     }
-    if (seq > 0xFFFFu) return;
-    const int ttl = (int)(seq & 0xFF), attempt = (int)(seq >> 8);
-    if (ttl < 1 || attempt >= PS_TR_MAX_ATTEMPTS) return;
-
-    struct tcp_trace_job *tj = tcp_job_by_port(st, pr.job_src_port);
+    /* The port names the probe; the sequence number must agree with it (a
+     * stray segment, or a reply to a probe whose port has since been reused). */
+    int ttl = 0, attempt = 0;
+    struct tcp_trace_job *tj = tcp_tr_port_owner(st, pr.job_src_port, &ttl, &attempt);
     if (!tj || tj->af != AF_INET) return;
+    if (seq != (((uint32_t)attempt << 8) | (uint32_t)ttl)) return;
+    if (ttl < 1 || attempt >= PS_TR_MAX_ATTEMPTS) return;
     if (kind == PS_TR_KIND_DEST && strcmp(pr.src_addr, tj->dest_addr_str) != 0) return;
     if (kind != PS_TR_KIND_DEST && pr.inner_dst[0] && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) return;
 
@@ -778,6 +821,34 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
                        kind == PS_TR_KIND_DEST ? -1 : pr.icmp_type,
                        kind == PS_TR_KIND_DEST ? 0 : pr.icmp_code, rx, now))
         tcp_tr_reap(tj, now);
+}
+
+static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
+                                uint32_t len, uint64_t ts_usec, int socket_id)
+{
+    struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
+    if (!st) return;
+    const uint64_t now = ps_tr_now();
+    const uint64_t rx  = ts_usec ? ts_usec : now;
+    if (socket_id == st->icmp_sock4)     tcp_tr_handle_reply(st, pkt, len, 0, rx, now);
+    else if (socket_id == st->tcp_sock4) tcp_tr_handle_reply(st, pkt, len, 1, rx, now);
+}
+
+/* A frame from one of our captures: strip the link header and treat the TCP
+ * segment like one read from the raw socket. ts_usec is the worker's wall
+ * clock (PACKET_DATA), mapped onto the engine's clock by its age. */
+static void tcp_tr_on_packet(ps_module_ctx_t *ctx, const uint8_t *pkt,
+                             uint32_t len, uint64_t ts_usec, int handle_id)
+{
+    struct tcp_tr_state *st = (struct tcp_tr_state *)ctx->userdata;
+    if (!st) return;
+    uint32_t ip_len = 0;
+    const uint8_t *ip = ps_tcpcap_ipv4(&st->cap, handle_id, pkt, len, &ip_len);
+    if (!ip) return;
+
+    const uint64_t now = ps_tr_now();
+    uint64_t rx = ps_priv_wall_to_mono(ts_usec, ps_platform_wall_usec(), now);
+    tcp_tr_handle_reply(st, ip, ip_len, 1, rx ? rx : now, now);
 }
 
 static void tcp_tr_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
@@ -804,11 +875,11 @@ const ps_module_t ps_tcp_traceroute_module = {
     .name        = "tcp_traceroute",
     .description = "Dual-stack TCP SYN traceroute",
     .version     = "1.0",
-    .flags       = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW,
+    .flags       = PS_MOD_ACTIVE | PS_MOD_NEEDS_RAW | PS_MOD_NEEDS_PCAP,
 
     .init        = tcp_tr_init,
     .shutdown    = tcp_tr_shutdown,
-    .on_packet   = NULL,
+    .on_packet   = tcp_tr_on_packet,
     .on_job      = tcp_tr_on_job,
     .on_response = tcp_tr_on_response,
     .tick        = tcp_tr_tick,

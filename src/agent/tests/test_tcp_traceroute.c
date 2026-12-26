@@ -399,6 +399,15 @@ static int t_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct socka
     }
     return 0;
 }
+/* Source port of the SYN last sent with this sequence number ((attempt << 8) | TTL). */
+static uint16_t tport_seq(uint32_t seq)
+{
+    for (int i = g_tsent_n - 1; i >= 0; i--) if (g_tsent[i].seq == seq) return g_tsent[i].sport;
+    return 0;
+}
+/* Source port of the first attempt for a TTL. */
+static uint16_t tport(int ttl) { return tport_seq((uint32_t)ttl); }
+
 static int t_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
 {
     (void)c;
@@ -442,7 +451,7 @@ static void test_synack_validation(void)
     struct tcp_trace_job *j = &st->jobs[0];
     CHECK(j->active && j->src4.s_addr != 0, "synack: source address learned");
     CHECK(verify_wire_tcp_checksum(g_last_pkt), "synack: SYN sent with valid checksum");
-    uint16_t port = j->src_port;
+    uint16_t port = tport(1);
 
     uint8_t pkt[64];
     /* RST|ACK from a third party to our port: ignored. */
@@ -481,7 +490,7 @@ static void test_tcp_unreachable_ends_trace(void)
     r.max_hops = 30; r.af = 4; r.tcp_port = 443;
     tcp_tr_on_job(&ctx, &r);
     struct tcp_trace_job *j = &st->jobs[0];
-    uint16_t port = j->src_port;
+    uint16_t port = tport(1);
 
     uint8_t pkt[56]; memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
@@ -581,13 +590,14 @@ static void test_tcp_windowed_retry_late(void)
     struct tcp_trace_job *j = tjob(st, "W");
     int ok = g_tsent_n == 4;
     for (int k = 0; k < g_tsent_n; k++)
-        if (g_tsent[k].seq != g_tsent[k].ttl || g_tsent[k].sport != j->src_port) ok = 0;
-    CHECK(ok, "tcp window: one SYN per TTL 1-4, seq = TTL, job source port");
+        if (g_tsent[k].seq != g_tsent[k].ttl || g_tsent[k].sport < TCP_TR_SRC_PORT_LO ||
+            g_tsent[k].sport > TCP_TR_SRC_PORT_HI) ok = 0;
+    CHECK(ok && j, "tcp window: one SYN per TTL 1-4, seq = TTL, source port in the module's range");
 
     uint8_t pkt[64];
     for (int t = 1; t <= 4; t++) {
         if (t == 3) continue;
-        uint32_t n = mk_icmp_quote(pkt, "10.4.0.1", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
+        uint32_t n = mk_icmp_quote(pkt, "10.4.0.1", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, tport(t), (uint32_t)t);
         tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     }
     tadvance(&ctx, 500);
@@ -600,7 +610,7 @@ static void test_tcp_windowed_retry_late(void)
     CHECK(tcount("traceroute.hop", "\"hop_number\":4") == 1 &&
           tcount("traceroute.hop", "\"hop_number\":3,\"address\":\"\"") == 1,
           "tcp retry: hops up to 4 published, TTL 3 silent");
-    uint32_t n = mk_icmp_quote(pkt, "10.4.0.3", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 3);
+    uint32_t n = mk_icmp_quote(pkt, "10.4.0.3", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, tport(3), 3);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     CHECK(tcount("traceroute.hop", "\"hop_number\":3,\"address\":\"10.4.0.3\"") == 1 &&
           tcount("traceroute.hop", "\"correction\":true") == 1, "tcp late: correction published");
@@ -623,18 +633,98 @@ static void test_tcp_synack_completes(void)
     uint8_t pkt[64];
     uint32_t n;
     for (int t = 1; t <= 4; t++) {
-        n = mk_icmp_quote(pkt, "10.4.2.1", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
+        n = mk_icmp_quote(pkt, "10.4.2.1", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, tport(t), (uint32_t)t);
         tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     }
     tadvance(&ctx, 150);                                  /* TTLs 5-8 out */
-    uint32_t m = mk_tcp_reply(pkt, "192.0.2.42", j->src_port, TCP_FLAG_SYN | TCP_FLAG_ACK, 6u + 1u);
+    uint32_t m = mk_tcp_reply(pkt, "192.0.2.42", tport(6), TCP_FLAG_SYN | TCP_FLAG_ACK, 6u + 1u);
     tcp_tr_on_response(&ctx, pkt, m, 0, st->tcp_sock4);
     CHECK(tcount("traceroute.complete", NULL) == 0, "tcp reach: waits for TTL 5 in front of the destination");
-    n = mk_icmp_quote(pkt, "10.4.2.5", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 5);
+    n = mk_icmp_quote(pkt, "10.4.2.5", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, tport(5), 5);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     CHECK(tcount("traceroute.complete", "\"reached_destination\":true") == 1 &&
           tcount("traceroute.complete", "\"hop_count\":6") == 1, "tcp reach: SYN-ACK for TTL 6 completes at 6");
     CHECK(tcount("traceroute.hop", NULL) == 6, "tcp reach: nothing published past the destination");
+    tcp_tr_shutdown(&ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* Destination replies from a capture (macOS / BSD)                     */
+/* ------------------------------------------------------------------ */
+
+static int  g_pcap_opens;
+static char g_pcap_iface[32], g_pcap_filter[256];
+static int t_open_pcap(ps_module_ctx_t *c, const char *iface, const char *bpf, uint32_t snaplen)
+{
+    (void)c; (void)snaplen;
+    g_pcap_opens++;
+    snprintf(g_pcap_iface, sizeof(g_pcap_iface), "%s", iface);
+    snprintf(g_pcap_filter, sizeof(g_pcap_filter), "%s", bpf);
+    return 70 + g_pcap_opens;
+}
+
+/* BSD kernels (macOS) never hand inbound TCP segments to a raw socket, so
+ * there the SYN-ACK / RST of the destination is read from a capture limited
+ * to our source-port range. */
+static void test_tcp_reply_from_capture(void)
+{
+    printf("test_tcp_reply_from_capture:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    ctx.open_pcap = t_open_pcap;
+    g_pcap_opens = 0;
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+
+    int h = tcp_tr_capture_for(&ctx, st, "test0");
+    CHECK(h == 71 && g_pcap_opens == 1 && strcmp(g_pcap_iface, "test0") == 0, "capture: opened on the interface");
+    CHECK(strstr(g_pcap_filter, "tcp") && strstr(g_pcap_filter, "24576-28671"),
+          "capture: filter limited to TCP to our source-port range");
+    CHECK(tcp_tr_capture_for(&ctx, st, "test0") == 71 && g_pcap_opens == 1, "capture: one handle per interface, reused");
+    CHECK(tcp_tr_capture_for(&ctx, st, "") < 0 && g_pcap_opens == 1, "capture: no interface, no capture");
+
+    struct ps_job r = tjobreq("C", "192.0.2.43", 443);
+    tcp_tr_on_job(&ctx, &r);
+    tadvance(&ctx, 100);
+    struct tcp_trace_job *j = tjob(st, "C");
+    uint8_t pkt[64], frame[96];
+    uint32_t n;
+    for (int t = 1; t <= 4; t++) {
+        n = mk_icmp_quote(pkt, "10.4.3.1", "192.0.2.43", ICMP_TYPE_TIME_EXCEEDED, 0, tport(t), (uint32_t)t);
+        tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    }
+    tadvance(&ctx, 150);
+
+    /* Ethernet frame carrying the SYN-ACK that acknowledges the SYN of TTL 5. */
+    memset(frame, 0, sizeof(frame));
+    frame[12] = 0x08; frame[13] = 0x00;
+    n = mk_tcp_reply(frame + 14, "192.0.2.43", tport(5), TCP_FLAG_SYN | TCP_FLAG_ACK, 5u + 1u);
+    tcp_tr_on_packet(&ctx, frame, 14 + n, 0, 99);
+    CHECK(tcount("traceroute.complete", NULL) == 0, "capture: frames from someone else's capture ignored");
+    tcp_tr_on_packet(&ctx, frame, 14 + n, 0, h);
+    CHECK(tcount("traceroute.complete", "\"reached_destination\":true") == 1 &&
+          tcount("traceroute.complete", "\"hop_count\":5") == 1, "capture: SYN-ACK from the capture completes the trace");
+    CHECK(tcount("traceroute.hop", "\"hop_number\":5,\"address\":\"192.0.2.43\"") == 1 &&
+          tcount("traceroute.hop", "\"reply_kind\":\"tcp_reply\"") == 1, "capture: destination hop published");
+    tcp_tr_shutdown(&ctx);
+
+    /* Loopback captures (DLT_NULL: 4-byte family header) work too; a
+     * truncated or non-IPv4 frame is ignored. */
+    tctx_init(&ctx); ctx.open_pcap = t_open_pcap; g_pcap_opens = 0;
+    tcp_tr_init(&ctx); st = ctx.userdata;
+    h = tcp_tr_capture_for(&ctx, st, "lo0");
+    struct ps_job r2 = tjobreq("C2", "192.0.2.44", 443);
+    tcp_tr_on_job(&ctx, &r2);
+    tadvance(&ctx, 100);
+    j = tjob(st, "C2");
+    memset(frame, 0, sizeof(frame));
+    uint32_t fam = AF_INET; memcpy(frame, &fam, 4);
+    n = mk_tcp_reply(frame + 4, "192.0.2.44", tport(1), TCP_FLAG_RST | TCP_FLAG_ACK, 1u + 1u);
+    tcp_tr_on_packet(&ctx, frame, 10, 0, h);
+    uint8_t junk[40]; memset(junk, 0xff, sizeof(junk));
+    tcp_tr_on_packet(&ctx, junk, sizeof(junk), 0, h);
+    CHECK(tcount("traceroute.complete", NULL) == 0, "capture: truncated / foreign frames ignored");
+    tcp_tr_on_packet(&ctx, frame, 4 + n, 0, h);
+    CHECK(tcount("traceroute.complete", "\"hop_count\":1") == 1, "capture: RST in a loopback frame completes at TTL 1");
     tcp_tr_shutdown(&ctx);
 }
 
@@ -649,7 +739,7 @@ static void test_tcp_dead_gap(void)
     tcp_tr_on_job(&ctx, &r);
     struct tcp_trace_job *j = tjob(st, "G");
     uint8_t pkt[64];
-    uint32_t n = mk_icmp_quote(pkt, "10.4.1.1", "192.0.2.41", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 1);
+    uint32_t n = mk_icmp_quote(pkt, "10.4.1.1", "192.0.2.41", ICMP_TYPE_TIME_EXCEEDED, 0, tport(1), 1);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
     tadvance(&ctx, 20000);
     CHECK(tcount("traceroute.complete", "\"reason\":\"dead_gap\"") == 1 &&
@@ -658,34 +748,59 @@ static void test_tcp_dead_gap(void)
     tcp_tr_shutdown(&ctx);
 }
 
-/* Review Goal 2 item 10: the source port (and so the ECMP flow) depends on
- * the destination, not on the job slot, so re-traces follow the same path. */
-static void test_tcp_stable_source_port(void)
+/* Every SYN is its own flow: a stateful NAT or firewall treats one 4-tuple
+ * as one connection and drops a trace's later SYNs (or their replies) when
+ * they share it. The port names the probe; the sequence number must agree. */
+static void test_tcp_port_per_probe(void)
 {
-    printf("test_tcp_stable_source_port:\n");
+    printf("test_tcp_port_per_probe:\n");
     ps_module_ctx_t ctx; tctx_init(&ctx);
     tcp_tr_init(&ctx);
     struct tcp_tr_state *st = ctx.userdata;
-    struct ps_job filler = tjobreq("F", "198.51.100.200", 443);
-    tcp_tr_on_job(&ctx, &filler);                 /* occupies slot 0 */
     struct ps_job a = tjobreq("A", "192.0.2.42", 443);
     tcp_tr_on_job(&ctx, &a);
-    uint16_t pa = tjob(st, "A")->src_port;
-    CHECK(pa >= TCP_TR_SRC_PORT_LO && pa <= TCP_TR_SRC_PORT_HI, "tcp flow: port in the module's range");
-    struct ps_job a2 = tjobreq("A2", "192.0.2.42", 443);
-    tcp_tr_on_job(&ctx, &a2);
-    CHECK(tjob(st, "A2")->src_port != pa, "tcp flow: concurrent trace to the same target gets its own port");
-    tcp_tr_shutdown(&ctx);
+    tadvance(&ctx, 100);
+    struct ps_job b = tjobreq("B", "192.0.2.42", 443);      /* same target, at the same time */
+    tcp_tr_on_job(&ctx, &b);
+    tadvance(&ctx, 1300);                                    /* retries of the silent TTLs too */
+    int distinct = g_tsent_n >= 12, in_range = 1;
+    for (int i = 0; i < g_tsent_n; i++) {
+        if (g_tsent[i].sport < TCP_TR_SRC_PORT_LO || g_tsent[i].sport > TCP_TR_SRC_PORT_HI) in_range = 0;
+        for (int k = 0; k < i; k++) if (g_tsent[k].sport == g_tsent[i].sport) distinct = 0;
+    }
+    CHECK(distinct, "tcp ports: no two SYNs share a source port (TTLs, retries, traces)");
+    CHECK(in_range, "tcp ports: all in the module's range");
 
-    tctx_init(&ctx);                              /* later, nothing else running */
-    tcp_tr_init(&ctx);
-    st = ctx.userdata;
-    struct ps_job again = tjobreq("A3", "192.0.2.42", 443);
-    tcp_tr_on_job(&ctx, &again);
-    CHECK(tjob(st, "A3")->src_port == pa, "tcp flow: re-trace of the same target uses the same port");
-    struct ps_job other = tjobreq("B", "192.0.2.43", 443);
-    tcp_tr_on_job(&ctx, &other);
-    CHECK(tjob(st, "B")->src_port != pa, "tcp flow: another target gets another port");
+    /* First SYN of trace A (TTL 1) and first of trace B. */
+    uint16_t pa = g_tsent[0].sport, pb = 0;
+    for (int i = 4; i < g_tsent_n && !pb; i++) if (g_tsent[i].seq == 1) pb = g_tsent[i].sport;
+    uint8_t pkt[64];
+    uint32_t n = mk_icmp_quote(pkt, "10.9.0.1", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, pa, 2);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    CHECK(tcount("traceroute.hop", "10.9.0.1") == 0, "tcp ports: a quote whose sequence disagrees with the port is ignored");
+    n = mk_icmp_quote(pkt, "10.9.0.1", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, pa, 1);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    CHECK(tcount("traceroute.hop", "\"job_id\":\"A\"") == 1 && tcount("traceroute.hop", "\"job_id\":\"B\"") == 0,
+          "tcp ports: the port credits the reply to its own trace");
+    n = mk_tcp_reply(pkt, "192.0.2.42", pb, TCP_FLAG_SYN | TCP_FLAG_ACK, 1u + 1u);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
+    CHECK(tcount("traceroute.complete", "\"job_id\":\"B\"") == 1 && tcount("traceroute.complete", "\"job_id\":\"A\"") == 0,
+          "tcp ports: a SYN-ACK completes the trace that owns the port, not its twin");
+
+    /* The rotation walks the whole range before a port comes back. */
+    uint16_t first = tcp_tr_port_take(st, tjob(st, "A"), 9, 0);
+    int reused = 0;
+    for (int i = 1; i < TCP_TR_SRC_PORT_SPAN; i++)
+        if (tcp_tr_port_take(st, tjob(st, "A"), 9, 0) == first) reused = 1;
+    CHECK(!reused && tcp_tr_port_take(st, tjob(st, "A"), 9, 0) == first,
+          "tcp ports: a port is reused only after every other port");
+
+    /* A port whose trace is gone answers to nobody. */
+    int ttl = 0, att = 0;
+    st->ports[0].serial = 0x7fffffff;
+    CHECK(tcp_tr_port_owner(st, TCP_TR_SRC_PORT_LO, &ttl, &att) == NULL &&
+          tcp_tr_port_owner(st, (uint16_t)(TCP_TR_SRC_PORT_HI + 1), &ttl, &att) == NULL,
+          "tcp ports: stale and foreign ports have no owner");
     tcp_tr_shutdown(&ctx);
 }
 
@@ -704,8 +819,9 @@ int main(void)
     test_tcp_unreachable_ends_trace();
     test_tcp_windowed_retry_late();
     test_tcp_synack_completes();
+    test_tcp_reply_from_capture();
     test_tcp_dead_gap();
-    test_tcp_stable_source_port();
+    test_tcp_port_per_probe();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

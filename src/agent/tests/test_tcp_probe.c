@@ -437,6 +437,62 @@ static void test_syn_probe_wire_checksum(void)
     printf("  PASS: SYN probe checksum valid for its ip_src\n");
 }
 
+/* ------------------------------------------------------------------ */
+/* Replies from a capture (macOS / BSD: raw sockets get no inbound TCP)  */
+/* ------------------------------------------------------------------ */
+
+static char g_pres[4][256];
+static int  g_pres_n, g_popens;
+static int p_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return 1 + p; }
+static int p_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d, const uint8_t *pkt, uint32_t len)
+{ (void)c; (void)h; (void)ttl; (void)d; (void)pkt; (void)len; return 0; }
+static int p_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
+{
+    (void)c; (void)n;
+    if (strcmp(ch, "probe.result") == 0 && g_pres_n < 4) snprintf(g_pres[g_pres_n++], sizeof(g_pres[0]), "%s", json);
+    return 1;
+}
+static int p_open_pcap(ps_module_ctx_t *c, const char *iface, const char *bpf, uint32_t snaplen)
+{ (void)c; (void)iface; (void)bpf; (void)snaplen; return 40 + (++g_popens); }
+
+static void test_probe_reply_from_capture(void)
+{
+    printf("test_probe_reply_from_capture:\n");
+    ps_module_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    ctx.create_raw_socket = p_create_raw; ctx.send_raw = p_send_raw; ctx.publish = p_publish;
+    ctx.open_pcap = p_open_pcap;
+    g_pres_n = g_popens = 0;
+    probe_init(&ctx);
+    struct tcp_probe_state *st = ctx.userdata;
+    int h = ps_tcpcap_for(&ctx, &st->cap, "tcp_probe", "test0",
+                          TCP_PROBE_BASE_SRC_PORT, TCP_PROBE_BASE_SRC_PORT + TCP_PROBE_MAX_JOBS - 1);
+    CHECK(h == 41, "probe capture: opened");
+
+    struct ps_job j; memset(&j, 0, sizeof(j));
+    snprintf(j.job_id, sizeof(j.job_id), "PC");
+    snprintf(j.destination, sizeof(j.destination), "192.0.2.90");
+    snprintf(j.method, sizeof(j.method), "tcp");
+    j.tcp_port = 9;                                   /* not a banner port: no connect() */
+    CHECK(!is_banner_port(9) && probe_on_job(&ctx, &j) == 0, "probe capture: job starts");
+
+    /* Ethernet frame: SYN-ACK from the target to slot 0's source port. */
+    uint8_t f[14 + 40]; memset(f, 0, sizeof(f));
+    f[12] = 0x08; f[13] = 0x00;
+    uint8_t *ip = f + 14;
+    ip[0] = 0x45; ip[9] = IPPROTO_TCP;
+    struct in_addr a; inet_pton(AF_INET, "192.0.2.90", &a); memcpy(ip + 12, &a, 4);
+    uint16_t sp = htons(9), dp = htons(TCP_PROBE_BASE_SRC_PORT);
+    memcpy(ip + 20, &sp, 2); memcpy(ip + 22, &dp, 2);
+    ip[32] = 0x50; ip[33] = TCP_FLAG_SYN | TCP_FLAG_ACK;
+
+    probe_on_packet(&ctx, f, sizeof(f), 0, 99);
+    CHECK(g_pres_n == 0, "probe capture: frame from another capture ignored");
+    probe_on_packet(&ctx, f, sizeof(f), 0, h);
+    CHECK(g_pres_n == 1 && strstr(g_pres[0], "\"state\":\"open\"") && strstr(g_pres[0], "\"port\":9"),
+          "probe capture: SYN-ACK from the capture reports the port open");
+    probe_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_probe ===\n");
@@ -451,6 +507,7 @@ int main(void)
     test_banner_port_detection();
     test_tcp_checksum_consistency();
     test_syn_probe_wire_checksum();
+    test_probe_reply_from_capture();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 
