@@ -79,6 +79,112 @@ static void test_encode_create_raw_socket_v6(void)
     printf("  PASS: encode CREATE_RAW_SOCKET IPv6\n");
 }
 
+/* Goal 2 item 4: CREATE_RAW_SOCKET carries options (send-only, inbound
+ * destination-port filter); the old 2-byte form still decodes. */
+static void test_create_raw_socket_ex_roundtrip(void)
+{
+    uint8_t buf[64];
+    size_t len = ps_priv_encode_create_raw_socket_ex(buf, sizeof(buf), AF_INET, IPPROTO_TCP,
+                                                     PS_RAW_F_DPORT_FILTER, 24576, 25599);
+    assert(len == sizeof(struct ps_priv_msg) + PS_RAW_REQ_LEN);
+    struct ps_priv_msg hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    assert(hdr.opcode == PS_OP_CREATE_RAW_SOCKET);
+    struct ps_raw_socket_req req;
+    assert(ps_priv_decode_create_raw_socket(buf + sizeof(hdr), hdr.payload_len, &req) == 0);
+    assert(req.af == AF_INET && req.proto == IPPROTO_TCP);
+    assert(req.flags == PS_RAW_F_DPORT_FILTER && req.dport_lo == 24576 && req.dport_hi == 25599);
+
+    len = ps_priv_encode_create_raw_socket(buf, sizeof(buf), AF_INET, IPPROTO_ICMP);
+    memcpy(&hdr, buf, sizeof(hdr));
+    assert(ps_priv_decode_create_raw_socket(buf + sizeof(hdr), hdr.payload_len, &req) == 0);
+    assert(req.af == AF_INET && req.proto == IPPROTO_ICMP && req.flags == 0);
+    assert(ps_priv_decode_create_raw_socket(buf + sizeof(hdr), 1, &req) < 0);
+    printf("  PASS: CREATE_RAW_SOCKET options round trip (and legacy form)\n");
+}
+
+/* Minimal classic-BPF interpreter for the instructions the filter uses. */
+static uint32_t run_bpf(const struct ps_bpf_insn *prog, int n, const uint8_t *pkt, uint32_t len)
+{
+    uint32_t A = 0, X = 0;
+    for (int pc = 0; pc < n; pc++) {
+        const struct ps_bpf_insn *in = &prog[pc];
+        switch (in->code) {
+        case PS_BPF_LDX_B_MSH:
+            if (in->k >= len) return 0;
+            X = 4u * (pkt[in->k] & 0x0f);
+            break;
+        case PS_BPF_LD_H_IND:
+            if (X + in->k + 2 > len) return 0;
+            A = ((uint32_t)pkt[X + in->k] << 8) | pkt[X + in->k + 1];
+            break;
+        case PS_BPF_JGE_K: pc += (A >= in->k) ? in->jt : in->jf; break;
+        case PS_BPF_JGT_K: pc += (A >  in->k) ? in->jt : in->jf; break;
+        case PS_BPF_RET_K: return in->k;
+        default: return 0xdead;
+        }
+    }
+    return 0xdead;
+}
+
+static uint32_t filter_pkt(const struct ps_bpf_insn *prog, int n, int ihl_words, uint16_t dport)
+{
+    uint8_t pkt[80];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = (uint8_t)(0x40 | ihl_words);
+    pkt[9] = IPPROTO_TCP;
+    uint8_t *tcp = pkt + 4 * ihl_words;
+    tcp[2] = (uint8_t)(dport >> 8);
+    tcp[3] = (uint8_t)(dport & 0xff);
+    return run_bpf(prog, n, pkt, (uint32_t)(4 * ihl_words + 20));
+}
+
+static void test_dport_filter_program(void)
+{
+    struct ps_bpf_insn prog[PS_BPF_DPORT_FILTER_LEN];
+    int n = ps_bpf_dport_filter(prog, 24576, 25599);
+    assert(n == PS_BPF_DPORT_FILTER_LEN);
+    assert(filter_pkt(prog, n, 5, 24576) != 0);
+    assert(filter_pkt(prog, n, 5, 25000) != 0);
+    assert(filter_pkt(prog, n, 5, 25599) != 0);
+    assert(filter_pkt(prog, n, 5, 24575) == 0);
+    assert(filter_pkt(prog, n, 5, 25600) == 0);
+    assert(filter_pkt(prog, n, 5, 22) == 0);          /* the SSH tunnel's traffic */
+    assert(filter_pkt(prog, n, 6, 25000) != 0);       /* IP options: header length honoured */
+    assert(filter_pkt(prog, n, 6, 22) == 0);
+    printf("  PASS: destination-port BPF filter accepts only the range\n");
+}
+
+/* Goal 2 item 7: RAW_RESPONSE carries the kernel receive time (wall clock,
+ * usec) ahead of the packet, like PACKET_DATA. */
+static void test_raw_response_timestamp_roundtrip(void)
+{
+    uint8_t buf[256];
+    uint8_t pkt[] = { 0x45, 0, 0, 28, 1, 2, 3, 4 };
+    size_t len = ps_priv_encode_raw_response(buf, sizeof(buf), 7, 1700000000123456ULL, pkt, sizeof(pkt));
+    assert(len == sizeof(struct ps_priv_msg) + 8 + sizeof(pkt));
+    struct ps_priv_msg hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    assert(hdr.opcode == PS_OP_RAW_RESPONSE && hdr.handle_id == 7 && hdr.payload_len == 8 + sizeof(pkt));
+    uint64_t ts;
+    memcpy(&ts, buf + sizeof(hdr), 8);
+    assert(ts == 1700000000123456ULL);
+    assert(memcmp(buf + sizeof(hdr) + 8, pkt, sizeof(pkt)) == 0);
+    printf("  PASS: RAW_RESPONSE timestamp round trip\n");
+}
+
+/* Wall-clock stamps from the worker map onto the agent's monotonic clock by
+ * their age. */
+static void test_wall_to_mono(void)
+{
+    const uint64_t real_now = 1700000000000000ULL, mono_now = 5000000000ULL;
+    assert(ps_priv_wall_to_mono(real_now - 1500, real_now, mono_now) == mono_now - 1500);
+    assert(ps_priv_wall_to_mono(0, real_now, mono_now) == 0);                    /* unknown */
+    assert(ps_priv_wall_to_mono(real_now + 50, real_now, mono_now) == mono_now);  /* future: clamp */
+    assert(ps_priv_wall_to_mono(real_now - 60000000ULL, real_now, mono_now) == 0); /* implausibly old */
+    printf("  PASS: wall-clock stamp to monotonic\n");
+}
+
 int main(void)
 {
     printf("test_priv_protocol:\n");
@@ -86,6 +192,10 @@ int main(void)
     test_encode_decode_open_pcap();
     test_encode_decode_send_raw();
     test_encode_create_raw_socket_v6();
+    test_create_raw_socket_ex_roundtrip();
+    test_dport_filter_program();
+    test_raw_response_timestamp_roundtrip();
+    test_wall_to_mono();
 
     /* activity async frame encode round-trip */
     {

@@ -496,7 +496,11 @@ static int probe_init(ps_module_ctx_t *ctx)
     st->tcp_sock4  = -1;
     st->icmp_sock4 = -1;
 
-    st->tcp_sock4 = ctx->create_raw_socket(ctx, AF_INET, IPPROTO_TCP);
+    /* Only our source-port range (Linux delivers every inbound TCP segment
+     * to a raw TCP socket otherwise). */
+    st->tcp_sock4 = ps_ctx_create_raw_socket_ex(ctx, AF_INET, IPPROTO_TCP, PS_RAW_SOCK_DPORT_FILTER,
+                                                TCP_PROBE_BASE_SRC_PORT,
+                                                TCP_PROBE_BASE_SRC_PORT + TCP_PROBE_MAX_JOBS - 1);
     if (st->tcp_sock4 < 0) {
         ps_warn("tcp_probe: could not create IPv4 TCP raw socket (handle=%d)",
                 st->tcp_sock4);

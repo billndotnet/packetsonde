@@ -3,6 +3,11 @@
 # Sections map to env vars (see src/agent/src/config_to_env.c).
 # Pre-existing PS_* env vars always win over file values, so operator
 # overrides at launch take precedence.
+#
+# Values may be quoted ("x" or 'x'); a comment may follow a value after
+# whitespace (  # ...). Agents older than 2026-12 did neither: they kept the
+# quotes and the comment as part of the value, so for them write values
+# unquoted and put comments on their own line.
 
 # ---- key storage -----------------------------------------------------
 [keys]
@@ -37,7 +42,10 @@ port             = "8442"
 key              = "agent"
 authorized_dir   = "/etc/packetsonded/keys/authorized"
 max_clients      = "64"
-packetsonde_bin  = "/usr/local/bin/packetsonde"
+# CLI used for --via sessions and sweep.request. Default: "packetsonde" from
+# PATH, which finds both the source install (/usr/local/bin) and the .deb
+# (/usr/bin). Set a full path only for a binary outside PATH.
+#packetsonde_bin  = "/usr/bin/packetsonde"
 
 # ---- NetFlow / IPFIX export ------------------------------------------
 # Sends expired flows to a collector. 5 = NetFlow v5, 9 = NetFlow v9,
@@ -48,26 +56,41 @@ version   = "9"
 source_id = "20563"
 
 # ---- central management (rna-packetsonde) ----------------------------
-# When url is set, the agent enrolls with central on first boot and checks
-# in periodically. http:// is fine for dev; use https:// + verify in prod.
-[central]
-url             = ""            # e.g. https://central.example:8700  (empty = disabled)
-agent_id        = ""            # empty -> hostname
-deployment_mode = "host"        # host | proxy | trunk | bridge
-verify          = "1"           # 0 to skip TLS verify (dev / self-signed)
-ca_cert         = ""            # optional internal CA pin
-checkin_seconds = "60"
-report_mode     = "direct"      # "relay" -> forward events through relay_via instead of POSTing central
-relay_via       = ""            # edge: relay agent name when report_mode = "relay"
+# Disabled: the whole section is commented out. Uncomment it and set url to
+# enroll with central on first boot and check in periodically. http:// is
+# fine for dev; use https:// + verify in prod. Comments sit on their own
+# lines so that older agents (which kept inline comments as part of the
+# value) do not read a non-empty url and try to enroll against it.
+#[central]
+# e.g. https://central.example:8700  (empty = disabled)
+#url             = ""
+# empty -> hostname
+#agent_id        = ""
+# host | proxy | trunk | bridge
+#deployment_mode = "host"
+# 0 to skip TLS verify (dev / self-signed)
+#verify          = "1"
+# optional internal CA pin
+#ca_cert         = ""
+#checkin_seconds = "60"
+# "relay" -> forward events through relay_via instead of POSTing central
+#report_mode     = "direct"
+# edge: relay agent name when report_mode = "relay"
+#relay_via       = ""
 # Repeat sightings: the first is sent at once, repeats inside the window are
 # sent as one summary (count, first/last, gaps, timeline) when it ends.
-#dedupe_window_s  = "900"       # every kind; "0" disables suppression
-#dedupe_window_dns = "300"      # per kind: dedupe_window_<kind> (last segment or full kind with '_')
-#dedupe_table_max = "2048"      # keys tracked; the least recently seen is summarised and evicted
+# Every kind; "0" disables suppression:
+#dedupe_window_s  = "900"
+# Per kind: dedupe_window_<kind> (last segment or full kind with '_'):
+#dedupe_window_dns = "300"
+# Keys tracked; the least recently seen is summarised and evicted:
+#dedupe_table_max = "2048"
 
 # ---- relay role ------------------------------------------------------
 # A relay accepts ingest frames from edge agents over the mTLS channel,
 # appends a signed chain-of-custody attestation, and forwards to central.
 [relay]
-role          = "0"             # "1" on a relay-capable agent
-allow_sources = ""              # comma-separated agent_ids/fingerprints this relay forwards for
+# "1" on a relay-capable agent
+role          = "0"
+# comma-separated agent_ids/fingerprints this relay forwards for
+allow_sources = ""

@@ -8,7 +8,10 @@
  *
  * Probe identifier: source port varies per flow (33000 + flow_index * 1024).
  * Hop identification: destination port = 33434 + hop (1-based).
- * Payload: 2-byte flow_id (identifies which flow in the ICMP echo).
+ * Payload: 2-byte flow_id + 2-byte hop, padded by `attempt` zero bytes: the
+ *   UDP length (quoted in every ICMP reply) tells which attempt was answered.
+ * Retries: a silent probe is re-sent up to 2 more times (trace_engine.h
+ *   timeouts) while fewer than 3 consecutive hops have been silent.
  *
  * State machine: probe all flows at TTL N before advancing to TTL N+1.
  *   cur_hop=1, cur_flow=0 → probe flow 0 at TTL 1
@@ -37,6 +40,7 @@
 #include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
+#include "trace_engine.h"   /* ps_tr_now, PS_TR_* retry constants */
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -45,13 +49,14 @@
 #define DUBLIN_MAX_JOBS        64
 #define DUBLIN_MAX_FLOWS       32
 #define DUBLIN_DEFAULT_FLOWS   6
-#define DUBLIN_TIMEOUT_USEC    (800 * 1000ULL)   /* per-probe wait: 800ms (was 3s -> dominated wall time) */
 #define DUBLIN_MAX_DEAD_GAP    12                /* stop once N consecutive hops go dark after the path replied.
                                                   * 12 (not 4): interior gaps of 4-8 silent hops are normal on
                                                   * internet paths; a small threshold falsely cut reachable
                                                   * targets short. Only trip on a genuine long dead tail. */
 #define DUBLIN_BASE_SRC_PORT   33000
 #define DUBLIN_PORT_STRIDE     1024
+#define DUBLIN_PORT_OFFSETS    512               /* per-destination offset within a stride:
+                                                  * 33000 + 31*1024 + 511 still fits in 16 bits */
 #define DUBLIN_BASE_DST_PORT   33434             /* FIXED for every probe of every flow: the
                                                   * 5-tuple must not change with TTL or ECMP
                                                   * routers hash each TTL differently (H11) */
@@ -73,6 +78,7 @@
 
 struct dublin_flow {
     uint16_t src_port;
+    uint64_t sent_usec[DUBLIN_MAX_HOPS + 1][PS_TR_MAX_ATTEMPTS]; /* per TTL, per attempt */
     char     hop_ips[64][46];   /* recorded IP at each hop for diamond analysis */
     int      hop_count;
     int      reached;           /* destination responded (port unreachable) */
@@ -80,7 +86,9 @@ struct dublin_flow {
 };
 
 struct dublin_trace_job {
-    int      active;
+    int      active;            /* trace running */
+    int      lingering;         /* finished; slot kept for late replies until linger_until */
+    uint64_t linger_until;
     int      job_index;
     char     job_id[64];
     char     destination[256];
@@ -99,7 +107,13 @@ struct dublin_trace_job {
     int      cur_flow;          /* which flow is being probed at cur_hop */
     int      any_reply_seen;    /* the path has started responding (arm the dead-gap early-stop) */
     int      consec_dead_hops;  /* consecutive hops where no flow replied (early-stop when >= MAX_DEAD_GAP) */
-    uint64_t probe_sent_usec;
+    uint64_t probe_sent_usec;   /* send time of the current attempt */
+    int      probe_attempt;     /* 0-based attempt of the probe in flight */
+    int      send_pending;      /* the next probe is held back by low-TTL pacing */
+    uint64_t send_due;          /* ... since this time */
+    int      silent_run;        /* consecutive hops where no flow replied (bounds retries) */
+    int      hop_replies;       /* flows that replied at cur_hop */
+    int      hop_timeouts;      /* flows that ended silent at cur_hop */
     int      probe_replied;
     double   probe_rtt_ms;
     char     reply_addr[64];
@@ -116,21 +130,39 @@ struct dublin_state {
 /* Port generation                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Offset shared by all of a job's flows: a hash of the destination, so a
+ * re-trace of the same target probes the same ECMP flows (it used to be the
+ * job slot), moved on to the next offset no other live job uses so ports
+ * stay unique among jobs (review H7). */
+static int dublin_port_offset(const struct dublin_state *st, const struct dublin_trace_job *self)
+{
+    uint32_t h = 2166136261u;
+    for (const char *c = self->dest_addr_str; *c; c++) { h ^= (uint8_t)*c; h *= 16777619u; }
+    for (int k = 0; k < DUBLIN_PORT_OFFSETS; k++) {
+        int off = (int)((h + (uint32_t)k) % DUBLIN_PORT_OFFSETS), used = 0;
+        for (int i = 0; i < DUBLIN_MAX_JOBS && !used; i++) {
+            const struct dublin_trace_job *o = &st->jobs[i];
+            if (o == self || (!o->active && !o->lingering) || o->random_ports) continue;
+            if (o->flow_count > 0 &&
+                (o->flows[0].src_port - DUBLIN_BASE_SRC_PORT) % DUBLIN_PORT_STRIDE == off) used = 1;
+        }
+        if (!used) return off;
+    }
+    return self->job_index;   /* unreachable: more offsets than job slots */
+}
+
 /*
  * Generate source ports for all flows.
- * Spread (default): base + flow_index * stride → 33000, 34024, 35048...
+ * Spread (default): base + flow_index * stride + per-destination offset.
  * Random: DJB hash of (destination + timestamp) seeded, then LCG into 33000-60000
  */
-static void dublin_generate_ports(struct dublin_trace_job *job)
+static void dublin_generate_ports(const struct dublin_state *st, struct dublin_trace_job *job)
 {
     if (!job->random_ports) {
-        /* + job_index (< DUBLIN_MAX_JOBS < DUBLIN_PORT_STRIDE) makes every
-         * (job, flow) source port unique among active jobs, so replies are
-         * attributed to the right job (review H7). */
+        const int off = dublin_port_offset(st, job);
         for (int i = 0; i < job->flow_count; i++) {
             job->flows[i].src_port = (uint16_t)(DUBLIN_BASE_SRC_PORT +
-                                                i * DUBLIN_PORT_STRIDE +
-                                                job->job_index);
+                                                i * DUBLIN_PORT_STRIDE + off);
         }
     } else {
         /* DJB hash seed from destination + timestamp */
@@ -163,8 +195,8 @@ static void dublin_generate_ports(struct dublin_trace_job *job)
  * constant across TTLs (that is what makes the per-flow hop lists real
  * paths). The TTL is carried in the IP ID instead (ip_id), which routers
  * quote back in time-exceeded / unreachable replies.
- * Payload encodes flow_id (2 bytes) + hop (2 bytes).
- * Returns total length (32), or 0 on error.
+ * Payload encodes flow_id (2 bytes) + hop (2 bytes), then `attempt` pad bytes.
+ * Returns total length (32 + attempt), or 0 on error.
  */
 static uint32_t build_dublin_udpv4_probe(uint8_t *buf, size_t bufsz,
                                           uint8_t ttl,
@@ -172,11 +204,13 @@ static uint32_t build_dublin_udpv4_probe(uint8_t *buf, size_t bufsz,
                                           int hop,
                                           uint16_t src_port,
                                           uint16_t flow_id,
-                                          uint16_t ip_id)
+                                          uint16_t ip_id,
+                                          int attempt)
 {
-    if (bufsz < 32) return 0;
+    if (attempt < 0) attempt = 0;
+    if (bufsz < (size_t)(32 + attempt)) return 0;
 
-    const uint16_t udp_total = 12;     /* 8 header + 4 payload */
+    const uint16_t udp_total = (uint16_t)(12 + attempt);   /* 8 header + 4 payload + attempt pad */
     const uint16_t ip_total  = 20 + udp_total;
     const uint16_t dst_port  = DUBLIN_BASE_DST_PORT;
 
@@ -216,8 +250,9 @@ static uint32_t build_dublin_udpv4_probe(uint8_t *buf, size_t bufsz,
     uint16_t hn = htons((uint16_t)hop);
     memcpy(payload + 0, &fi, 2);
     memcpy(payload + 2, &hn, 2);
+    if (attempt > 0) memset(payload + 4, 0, (size_t)attempt);
 
-    return 32;
+    return (uint32_t)(32 + attempt);
 }
 
 /* ------------------------------------------------------------------ */
@@ -229,6 +264,7 @@ struct dublin_parse_result {
     int      is_time_exceeded;   /* 1 = TTL expired, 0 = port unreachable */
     uint16_t src_port;           /* inner UDP src port (= flow's src_port) */
     uint16_t dst_port;           /* inner UDP dst port (fixed) */
+    int      attempt;            /* from the quoted UDP length; -1 = unknown */
     uint16_t inner_ip_id;        /* quoted IP ID: encodes (job, TTL) */
     int      is_unreach_other;   /* dest-unreachable other than port-unreachable */
     char     src_addr[64];       /* source address of outer ICMP response */
@@ -296,6 +332,10 @@ static struct dublin_parse_result parse_dublin_icmpv4(const uint8_t *pkt,
     memcpy(&dp, inner_udp + 2, 2);
     res.src_port = ntohs(sp);
     res.dst_port = ntohs(dp);
+    uint16_t ul;
+    memcpy(&ul, inner_udp + 4, 2);
+    int att = (int)ntohs(ul) - 12;
+    res.attempt = (att >= 0 && att < PS_TR_MAX_ATTEMPTS) ? att : -1;
 
     res.is_time_exceeded = is_time_exceeded ? 1 : 0;
     res.is_unreach_other = is_unreach_other;
@@ -326,7 +366,8 @@ static void dublin_publish_hop(ps_module_ctx_t *ctx,
                                 const char *hostname,
                                 double rtt_ms,
                                 int replied,
-                                int is_filtered)
+                                int is_filtered,
+                                int correction)
 {
     char buf[1024];
     struct ps_json j;
@@ -351,6 +392,9 @@ static void dublin_publish_hop(ps_module_ctx_t *ctx,
     ps_json_key_int   (&j, "flow_count",     job->flow_count);
     ps_json_key_int   (&j, "flow_src_port",  job->flows[flow_id].src_port);
     ps_json_key_string(&j, "method",         "dublin");
+    /* Late reply for a (flow, TTL) already published silent: consumer
+     * replaces its hop for (job_id, flow_id, hop_number). */
+    if (correction) ps_json_key_bool(&j, "correction", 1);
     ps_json_object_end(&j);
 
     if (ps_json_finish(&j) > 0) {
@@ -543,13 +587,47 @@ static void dublin_publish_complete(ps_module_ctx_t *ctx,
 /* Job management                                                       */
 /* ------------------------------------------------------------------ */
 
+/* A free slot, else the lingering slot closest to expiry, else NULL. */
 static struct dublin_trace_job *find_free_dublin_job(struct dublin_state *st)
 {
+    struct dublin_trace_job *linger = NULL;
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
-        if (!st->jobs[i].active)
-            return &st->jobs[i];
+        struct dublin_trace_job *j = &st->jobs[i];
+        if (!j->active && !j->lingering) return j;
+        if (j->lingering && (!linger || j->linger_until < linger->linger_until)) linger = j;
     }
-    return NULL;
+    return linger;
+}
+
+/* The trace ended: keep the slot a little longer for late replies. */
+static void dublin_finish(struct dublin_trace_job *job)
+{
+    job->active       = 0;
+    job->lingering    = 1;
+    job->linger_until = ps_tr_now() + PS_TR_LINGER_USEC;
+}
+
+/* A reply for (flow, ttl) that is not the probe in flight. If that hop was
+ * published silent, record it and publish a correction. Returns 1 if used. */
+static int dublin_late_reply(ps_module_ctx_t *ctx, struct dublin_trace_job *tj,
+                             int flow, int ttl, int attempt, const char *addr,
+                             uint64_t rx)
+{
+    if (ttl < 1 || ttl > DUBLIN_MAX_HOPS || ttl > tj->flows[flow].hop_count) return 0;
+    char *rec = tj->flows[flow].hop_ips[ttl - 1];
+    if (strcmp(rec, "timeout") != 0) return 0;          /* answered, or never published */
+    if (attempt < 0 || attempt >= PS_TR_MAX_ATTEMPTS) attempt = 0;
+    uint64_t sent = tj->flows[flow].sent_usec[ttl][attempt];
+    if (!sent) return 0;                                /* that attempt was never sent */
+    strncpy(rec, addr, 45);
+    rec[45] = '\0';
+    char hostname[NI_MAXHOST] = {0};
+    dublin_resolve_hostname(addr, hostname, sizeof(hostname));
+    double rtt = rx > sent ? (double)(rx - sent) / 1000.0 : 0.0;
+    dublin_publish_hop(ctx, tj, ttl, flow, addr, hostname, rtt, 1, 0, 1);
+    ps_info("dublin_traceroute: job '%s' late reply flow %d hop %d from %s: correction published",
+            tj->job_id, flow, ttl, addr);
+    return 1;
 }
 
 /*
@@ -562,6 +640,17 @@ static void dublin_send_probe(ps_module_ctx_t *ctx, struct dublin_state *st,
     int flow = job->cur_flow;
     int hop  = job->cur_hop;
 
+    /* Low TTLs are shared with every other trace: wait for a pacing token
+     * (dublin_tick retries). The timeout only starts once the probe is out. */
+    const uint64_t t_now = ps_tr_now();
+    if (!job->send_pending) job->send_due = t_now;
+    if (!ps_tr_pace_take(AF_INET, hop, job->send_due, t_now)) {
+        job->send_pending  = 1;
+        job->probe_replied = 0;
+        return;
+    }
+    job->send_pending = 0;
+
     uint32_t pkt_len = build_dublin_udpv4_probe(
         buf, sizeof(buf),
         (uint8_t)hop,
@@ -569,28 +658,33 @@ static void dublin_send_probe(ps_module_ctx_t *ctx, struct dublin_state *st,
         hop,
         job->flows[flow].src_port,
         (uint16_t)flow,
-        dublin_ip_id(job->job_index, hop));
+        dublin_ip_id(job->job_index, hop),
+        job->probe_attempt);
 
+    const uint64_t now = ps_tr_now();
     if (pkt_len == 0) {
         ps_warn("dublin_traceroute: failed to build probe for job '%s' flow %d hop %d",
                 job->job_id, flow, hop);
         /* Skip this probe — treat as timeout */
-        job->probe_sent_usec = ps_platform_now_usec();
+        job->probe_sent_usec = now;
         job->probe_replied   = 0;
         return;
     }
 
-    ctx->send_raw(ctx, st->send_sock4, (uint8_t)hop,
-                  (const struct sockaddr *)&job->dest_sa, buf, pkt_len);
+    uint64_t tx = 0;   /* transport send time (RTT), when the worker reports it */
+    ps_ctx_send_raw_ts(ctx, st->send_sock4, (uint8_t)hop,
+                       (const struct sockaddr *)&job->dest_sa, buf, pkt_len, &tx);
 
-    job->probe_sent_usec = ps_platform_now_usec();
+    job->probe_sent_usec = now;   /* timeouts run on the module clock */
+    if (hop >= 1 && hop <= DUBLIN_MAX_HOPS && job->probe_attempt < PS_TR_MAX_ATTEMPTS)
+        job->flows[flow].sent_usec[hop][job->probe_attempt] = tx ? tx : now;
     job->probe_replied   = 0;
     job->probe_rtt_ms    = 0.0;
     job->reply_addr[0]   = '\0';
     job->reply_is_dest   = 0;
 
-    ps_debug("dublin_traceroute: sent probe job='%s' flow=%d hop=%d src_port=%u dst_port=%u",
-             job->job_id, flow, hop,
+    ps_debug("dublin_traceroute: sent probe job='%s' flow=%d hop=%d attempt=%d src_port=%u dst_port=%u",
+             job->job_id, flow, hop, job->probe_attempt,
              job->flows[flow].src_port,
              DUBLIN_BASE_DST_PORT);
 }
@@ -618,10 +712,10 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             job->flows[flow].hop_count = hop;
     }
 
-    /* Mark reached if destination responded */
-    if (job->reply_is_dest || (!is_filtered && !replied)) {
-        /* reply_is_dest set in on_response */
-    }
+    job->send_pending = 0;
+    if (replied && !is_filtered) job->hop_replies++;
+    else                         job->hop_timeouts++;
+    job->probe_attempt = 0;
 
     /* Resolve hostname (skip for timeouts) */
     char hostname[NI_MAXHOST] = {0};
@@ -632,7 +726,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
     /* Publish hop */
     dublin_publish_hop(ctx, job, hop, flow,
                        hop_addr, hostname,
-                       job->probe_rtt_ms, replied, is_filtered);
+                       job->probe_rtt_ms, replied, is_filtered, 0);
 
     /* Check if all flows done at this hop, or job complete. A flow is done
      * once it reached the destination or hit an ICMP unreachable. */
@@ -657,8 +751,13 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             if (hop - 1 < 64 && job->flows[f].hop_ips[hop - 1][0] &&
                 strcmp(job->flows[f].hop_ips[hop - 1], "timeout") != 0) { hop_had_reply = 1; break; }
         }
-        if (hop_had_reply) { job->any_reply_seen = 1; job->consec_dead_hops = 0; }
-        else if (job->any_reply_seen) { job->consec_dead_hops++; }
+        if (hop_had_reply) { job->any_reply_seen = 1; job->consec_dead_hops = 0; job->silent_run = 0; }
+        else {
+            job->silent_run++;
+            if (job->any_reply_seen) job->consec_dead_hops++;
+        }
+        job->hop_replies  = 0;
+        job->hop_timeouts = 0;
 
         /* All flows probed at this hop — advance hop, first unfinished flow */
         job->cur_hop++;
@@ -673,7 +772,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             ps_info("dublin_traceroute: job '%s' complete at hop %d (%d unique paths)",
                     job->job_id, hop, job->flow_count);
             dublin_publish_complete(ctx, job);
-            memset(job, 0, sizeof(*job));
+            dublin_finish(job);
             return;
         }
     } else {
@@ -682,7 +781,7 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
             /* All flows reached destination — wrap up */
             ps_info("dublin_traceroute: job '%s' all flows reached destination", job->job_id);
             dublin_publish_complete(ctx, job);
-            memset(job, 0, sizeof(*job));
+            dublin_finish(job);
             return;
         }
     }
@@ -706,7 +805,7 @@ static int dublin_init(ps_module_ctx_t *ctx)
     st->send_sock4 = -1;
     st->recv_sock4 = -1;
 
-    st->send_sock4 = ctx->create_raw_socket(ctx, AF_INET, IPPROTO_UDP);
+    st->send_sock4 = ps_ctx_create_raw_socket_ex(ctx, AF_INET, IPPROTO_UDP, PS_RAW_SOCK_SEND_ONLY, 0, 0);
     if (st->send_sock4 < 0) {
         ps_warn("dublin_traceroute: could not create IPv4 UDP send socket (handle=%d)",
                 st->send_sock4);
@@ -800,7 +899,7 @@ static int dublin_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
      * directly, so we use DUBLIN_DEFAULT_FLOWS for the initial implementation.
      */
 
-    dublin_generate_ports(tj);
+    dublin_generate_ports(st, tj);
 
     ps_info("dublin_traceroute: starting job '%s' -> '%s' (%s) max_hops=%d flows=%d random=%d",
             tj->job_id, tj->destination, tj->dest_addr_str,
@@ -816,8 +915,6 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
     struct dublin_state *st = (struct dublin_state *)ctx->userdata;
     if (!st) return;
 
-    (void)ts_usec;
-
     /* Only handle our ICMP recv socket */
     if (socket_id != st->recv_sock4) return;
 
@@ -826,23 +923,42 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     if (pr.dst_port != DUBLIN_BASE_DST_PORT) return;
 
-    /* Find the job: (src_port of its current flow, quoted destination,
-     * quoted IP ID == this job's id for the TTL in flight). */
+    const uint64_t now = ps_tr_now();
+    const uint64_t rx  = ts_usec ? ts_usec : now;
+
+    /* Find the job: (src_port of one of its flows, quoted destination,
+     * quoted IP ID == this job's id for some TTL). The probe in flight is
+     * handled by the walk; any other (flow, TTL) is a late reply. */
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
-        if (!tj->active) continue;
+        if (!tj->active && !tj->lingering) continue;
+        if (tj->lingering && now >= tj->linger_until) { memset(tj, 0, sizeof(*tj)); continue; }
         if (tj->af != AF_INET) continue;
-        if (tj->probe_replied) continue;  /* already handled */
-        if (tj->cur_flow >= tj->flow_count) continue;
-
-        /* Match src_port against current flow */
-        if (pr.src_port != tj->flows[tj->cur_flow].src_port) continue;
         if (pr.inner_dst[0] != '\0' && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) continue;
-        if (pr.inner_ip_id != dublin_ip_id(tj->job_index, tj->cur_hop)) continue;
+        if ((pr.inner_ip_id >> 8) != (tj->job_index & 0x7F)) continue;
+        const int ttl = pr.inner_ip_id & 0xFF;
 
-        uint64_t now = ps_platform_now_usec();
+        int flow = -1;
+        for (int f = 0; f < tj->flow_count; f++)
+            if (tj->flows[f].src_port == pr.src_port) { flow = f; break; }
+        if (flow < 0) continue;
+
+        const int in_flight = tj->active && !tj->probe_replied &&
+                              flow == tj->cur_flow && ttl == tj->cur_hop &&
+                              tj->cur_flow < tj->flow_count;
+        if (!in_flight) {
+            if (dublin_late_reply(ctx, tj, flow, ttl, pr.attempt, pr.src_addr, rx)) break;
+            continue;
+        }
+
+        if (pr.attempt > tj->probe_attempt) continue;   /* not sent yet: not ours */
+        if (tj->send_pending && pr.attempt >= tj->probe_attempt) continue;
+        uint64_t sent = tj->probe_sent_usec;
+        if (pr.attempt >= 0 && tj->cur_hop <= DUBLIN_MAX_HOPS &&
+            tj->flows[tj->cur_flow].sent_usec[tj->cur_hop][pr.attempt])
+            sent = tj->flows[tj->cur_flow].sent_usec[tj->cur_hop][pr.attempt];
         tj->probe_replied = 1;
-        tj->probe_rtt_ms  = (double)(now - tj->probe_sent_usec) / 1000.0;
+        tj->probe_rtt_ms  = rx > sent ? (double)(rx - sent) / 1000.0 : 0.0;
         strncpy(tj->reply_addr, pr.src_addr, sizeof(tj->reply_addr) - 1);
 
         /* Port Unreachable = destination reached for this flow; any other
@@ -870,15 +986,33 @@ static void dublin_tick(ps_module_ctx_t *ctx, uint64_t now_usec)
 
     for (int i = 0; i < DUBLIN_MAX_JOBS; i++) {
         struct dublin_trace_job *tj = &st->jobs[i];
+        if (tj->lingering && now_usec >= tj->linger_until) { memset(tj, 0, sizeof(*tj)); continue; }
         if (!tj->active) continue;
+        if (tj->send_pending) { dublin_send_probe(ctx, st, tj); continue; }
         if (tj->probe_replied) continue;
         if (tj->probe_sent_usec == 0) continue;
 
-        if ((now_usec - tj->probe_sent_usec) >= DUBLIN_TIMEOUT_USEC) {
-            ps_debug("dublin_traceroute: flow %d hop %d timed out for job '%s'",
-                     tj->cur_flow, tj->cur_hop, tj->job_id);
-            dublin_advance(ctx, st, tj, NULL, 0, 1 /* filtered */);
+        if (now_usec < tj->probe_sent_usec ||
+            (now_usec - tj->probe_sent_usec) < ps_tr_attempt_timeout_usec(tj->probe_attempt))
+            continue;
+
+        /* Retry a silent probe while the path is not dark (fewer than
+         * PS_TR_RETRY_MAX_SILENT silent hops in a row) and this hop is not
+         * already known to be silent (another flow timed out here and none
+         * answered). */
+        const int retry_ok = tj->probe_attempt + 1 < PS_TR_MAX_ATTEMPTS &&
+                             tj->silent_run < PS_TR_RETRY_MAX_SILENT &&
+                             (tj->hop_replies > 0 || tj->hop_timeouts == 0);
+        if (retry_ok) {
+            tj->probe_attempt++;
+            ps_debug("dublin_traceroute: flow %d hop %d silent, retry %d for job '%s'",
+                     tj->cur_flow, tj->cur_hop, tj->probe_attempt, tj->job_id);
+            dublin_send_probe(ctx, st, tj);
+            continue;
         }
+        ps_debug("dublin_traceroute: flow %d hop %d timed out for job '%s'",
+                 tj->cur_flow, tj->cur_hop, tj->job_id);
+        dublin_advance(ctx, st, tj, NULL, 0, 1 /* filtered */);
     }
 }
 

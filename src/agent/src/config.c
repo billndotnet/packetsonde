@@ -12,6 +12,33 @@ static char *trim(char *s)
     return s;
 }
 
+/* A value as written in the (TOML-style) file: an inline comment ('#' or ';'
+ * at the start of the value or after whitespace, outside quotes) is dropped,
+ * then one pair of matching surrounding quotes ("..." or '...'). A '#' inside
+ * a word (URL fragment) or inside quotes is kept. */
+static char *clean_value(char *v)
+{
+    v = trim(v);
+    char quote = 0;
+    for (char *p = v; *p; p++) {
+        if (quote) {
+            if (*p == quote) quote = 0;
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if ((*p == '#' || *p == ';') && (p == v || isspace((unsigned char)p[-1]))) {
+            *p = '\0';
+            break;
+        }
+    }
+    v = trim(v);
+    size_t n = strlen(v);
+    if (n >= 2 && (v[0] == '"' || v[0] == '\'') && v[n - 1] == v[0]) {
+        v[n - 1] = '\0';
+        v++;
+    }
+    return v;
+}
+
 static int parse_line(struct ps_config *cfg, char *current_section, const char *line)
 {
     char buf[PS_CONFIG_MAX_LINE];
@@ -32,7 +59,7 @@ static int parse_line(struct ps_config *cfg, char *current_section, const char *
     if (!eq) return -1;
     *eq = '\0';
     char *key = trim(s);
-    char *val = trim(eq + 1);
+    char *val = clean_value(eq + 1);
 
     if (cfg->count >= PS_CONFIG_MAX_SECTIONS * PS_CONFIG_MAX_KEYS) return -1;
 

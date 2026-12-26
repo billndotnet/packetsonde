@@ -53,14 +53,16 @@ neighbor_listener = true
 # netbios_listener = true
 # broadcast_listener = true
 
-# ── Active probing (disabled by default) ──
-# tcp_traceroute = true
-# udp_traceroute = true
-# icmp_traceroute = true
-# dublin_traceroute = true
-# tcp_probe = true
-# udp_probe = true
-# tls_probe = true
+# ── Active probing (ENABLED by default) ──
+# These modules are loaded unless set to false here. They send nothing on
+# their own: they probe only when a client asks for a traceroute or probe
+# job. icmp_traceroute is always loaded and cannot be turned off.
+# tcp_traceroute = false
+# udp_traceroute = false
+# dublin_traceroute = false
+# tcp_probe = false
+# udp_probe = false
+# tls_probe = false
 
 # ── Honeypot (requires separate honeypot.conf) ──
 # honeypot_listener = true

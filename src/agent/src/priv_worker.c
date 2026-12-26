@@ -6,7 +6,10 @@
 #include <poll.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
+#include <netinet/icmp6.h>
 #include <net/if.h>
 #include <arpa/inet.h>
 /* IPV6_RECVHOPLIMIT may not be exposed on all platforms without extensions */
@@ -46,6 +49,9 @@ struct raw_slot {
     int active;
     int af;      /* AF_INET / AF_INET6: v6 responses get a synthetic header */
     int proto;
+    int refs;       /* shared ICMP sockets: one per CREATE_RAW_SOCKET */
+    int shared;     /* plain ICMP / ICMPv6 socket handed to every module that asks */
+    int send_only;  /* never read (PS_RAW_F_SEND_ONLY) */
 };
 static struct raw_slot g_raw[PS_MAX_RAW_HANDLES];
 
@@ -61,6 +67,9 @@ static pthread_mutex_t g_write_mu = PTHREAD_MUTEX_INITIALIZER;
  * from the poll loop when the brain fd becomes writable again. */
 static struct ps_frame_writer g_out;
 static uint8_t g_tail[sizeof(struct ps_priv_msg) + PS_MAX_FRAME_PAYLOAD];
+/* Trace replies (RAW_RESPONSE) wait here instead of being dropped while the
+ * brain is briefly backed up; they go out before any new capture frame. */
+static uint8_t g_prio[1024 * 1024];
 
 /* ------------------------------------------------------------------ */
 /* Write helpers                                                        */
@@ -145,6 +154,22 @@ static int send_data_frame(const uint8_t *buf, size_t n)
     pthread_mutex_unlock(&g_write_mu);
     if (rc == PS_FRAME_BROKEN) {
         ps_error("priv_worker: brain stream broken (%zu-byte frame: %s); exiting",
+                 n, strerror(saved_errno));
+        return -1;
+    }
+    if (rc == PS_FRAME_DROPPED) log_drops(0);
+    return 0;
+}
+
+/* RAW_RESPONSE: queued (bounded) rather than dropped. 0, or -1 if broken. */
+static int send_priority_frame(const uint8_t *buf, size_t n)
+{
+    pthread_mutex_lock(&g_write_mu);
+    int rc = ps_frame_writer_send_priority(&g_out, buf, n);
+    int saved_errno = errno;
+    pthread_mutex_unlock(&g_write_mu);
+    if (rc == PS_FRAME_BROKEN) {
+        ps_error("priv_worker: brain stream broken (%zu-byte reply frame: %s); exiting",
                  n, strerror(saved_errno));
         return -1;
     }
@@ -288,15 +313,155 @@ static void handle_close_pcap(uint16_t handle_id)
 #endif
 }
 
+/* ---- in-kernel receive filters ------------------------------------ */
+
+/* Linux ABI values, spelled locally so this compiles (and is type-checked)
+ * everywhere; the helpers are only called on Linux. */
+#ifdef SO_ATTACH_FILTER
+#  define PS_SO_ATTACH_FILTER SO_ATTACH_FILTER
+#else
+#  define PS_SO_ATTACH_FILTER 26
+#endif
+#define PS_SOL_RAW     255     /* SOL_RAW */
+#define PS_ICMP_FILTER 1       /* <linux/icmp.h> ICMP_FILTER: bitmask of types to BLOCK */
+
+struct ps_sock_fprog {         /* layout of struct sock_fprog */
+    unsigned short      len;
+    struct ps_bpf_insn *filter;
+};
+
+static inline int attach_bpf(int fd, struct ps_bpf_insn *prog, int n)
+{
+    struct ps_sock_fprog fp;
+    fp.len    = (unsigned short)n;
+    fp.filter = prog;
+    return setsockopt(fd, SOL_SOCKET, PS_SO_ATTACH_FILTER, &fp, sizeof(fp));
+}
+
+/* IPv4 ICMP: pass only what the trace / probe modules parse. */
+static inline int icmp4_type_filter(int fd)
+{
+    uint32_t block = ~((1u << 0) | (1u << 3) | (1u << 11));  /* echo reply, unreachable, time exceeded */
+    return setsockopt(fd, PS_SOL_RAW, PS_ICMP_FILTER, &block, sizeof(block));
+}
+
+static void apply_receive_filters(int fd, int domain, int proto,
+                                  const struct ps_raw_socket_req *req)
+{
+#ifdef __linux__
+    if (domain == AF_INET && proto == IPPROTO_ICMP && icmp4_type_filter(fd) < 0)
+        ps_warn("priv_worker: ICMP_FILTER failed: %s", strerror(errno));
+    if (req->flags & PS_RAW_F_SEND_ONLY) {
+        struct ps_bpf_insn drop_all[1] = { { PS_BPF_RET_K, 0, 0, 0 } };
+        if (attach_bpf(fd, drop_all, 1) < 0)
+            ps_warn("priv_worker: drop-all filter failed: %s", strerror(errno));
+    } else if ((req->flags & PS_RAW_F_DPORT_FILTER) && domain == AF_INET &&
+               (proto == IPPROTO_TCP || proto == IPPROTO_UDP)) {
+        struct ps_bpf_insn prog[PS_BPF_DPORT_FILTER_LEN];
+        int n = ps_bpf_dport_filter(prog, req->dport_lo, req->dport_hi);
+        if (attach_bpf(fd, prog, n) < 0)
+            ps_warn("priv_worker: port filter failed: %s", strerror(errno));
+    }
+#else
+    (void)req;
+    (void)attach_bpf;          /* Linux-only helpers */
+    (void)icmp4_type_filter;
+    /* BSD / macOS: raw TCP/UDP sockets never receive TCP/UDP segments, and
+     * there is no ICMP type filter for IPv4. */
+#endif
+#ifdef ICMP6_FILTER
+    if (domain == AF_INET6 && proto == IPPROTO_ICMPV6) {
+        struct icmp6_filter f;
+        ICMP6_FILTER_SETBLOCKALL(&f);
+        ICMP6_FILTER_SETPASS(ICMP6_DST_UNREACH, &f);
+        ICMP6_FILTER_SETPASS(ICMP6_TIME_EXCEEDED, &f);
+        ICMP6_FILTER_SETPASS(ICMP6_ECHO_REPLY, &f);
+        if (setsockopt(fd, IPPROTO_ICMPV6, ICMP6_FILTER, &f, sizeof(f)) < 0)
+            ps_warn("priv_worker: ICMP6_FILTER failed: %s", strerror(errno));
+    }
+#endif
+#ifndef __linux__
+    (void)fd; (void)domain; (void)proto;
+#endif
+}
+
+/* ---- receive timestamps ---------------------------------------------- */
+
+static uint64_t wall_now_usec(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+}
+
+/* Ask the kernel to stamp each received packet (wall clock): SO_TIMESTAMPNS
+ * on Linux, SO_TIMESTAMP elsewhere (macOS, BSD). Best-effort: without it the
+ * worker stamps the packet when it reads it. */
+static void enable_rx_timestamps(int fd)
+{
+    int one = 1;
+#if defined(SO_TIMESTAMPNS)
+    if (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one)) == 0) return;
+#endif
+#if defined(SO_TIMESTAMP)
+    if (setsockopt(fd, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one)) == 0) return;
+#endif
+    (void)one;
+    ps_warn("priv_worker: no kernel receive timestamps on fd %d: %s", fd, strerror(errno));
+}
+
+/* The kernel receive stamp from a recvmsg() control buffer, or 0. */
+static uint64_t rx_stamp_from_cmsg(struct msghdr *msg)
+{
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET) continue;
+#if defined(SCM_TIMESTAMPNS)
+        if (c->cmsg_type == SCM_TIMESTAMPNS) {
+            struct timespec ts;
+            memcpy(&ts, CMSG_DATA(c), sizeof(ts));
+            return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+        }
+#endif
+#if defined(SCM_TIMESTAMP)
+        if (c->cmsg_type == SCM_TIMESTAMP) {
+            struct timeval tv;
+            memcpy(&tv, CMSG_DATA(c), sizeof(tv));
+            return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
+        }
+#endif
+    }
+    return 0;
+}
+
 static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_len)
 {
-    if (payload_len < 2) {
+    struct ps_raw_socket_req req;
+    if (ps_priv_decode_create_raw_socket(payload, payload_len, &req) < 0) {
         send_response(PS_OP_CREATE_RAW_SOCKET, PS_STATUS_INTERNAL, 0, NULL, 0);
         return;
     }
 
-    uint8_t af    = payload[0];
-    uint8_t proto = payload[1];
+    uint8_t af    = req.af;
+    uint8_t proto = req.proto;
+    int domain = (af == AF_INET6) ? AF_INET6 : AF_INET;
+
+    /* Plain ICMP sockets are shared by every module that asks: each reply
+     * is then read and forwarded once instead of once per module. */
+    const int is_icmp = (domain == AF_INET  && proto == IPPROTO_ICMP) ||
+                        (domain == AF_INET6 && proto == IPPROTO_ICMPV6);
+    const int shareable = is_icmp && req.flags == 0;
+    if (shareable) {
+        for (int i = 0; i < PS_MAX_RAW_HANDLES; i++) {
+            if (g_raw[i].active && g_raw[i].shared &&
+                g_raw[i].af == domain && g_raw[i].proto == proto) {
+                g_raw[i].refs++;
+                ps_info("priv_worker: shared raw socket handle %d (af=%d proto=%d refs=%d)",
+                        i, af, proto, g_raw[i].refs);
+                send_response(PS_OP_CREATE_RAW_SOCKET, PS_STATUS_OK, (uint16_t)i, NULL, 0);
+                return;
+            }
+        }
+    }
 
     /* Find a free slot */
     int slot = -1;
@@ -308,7 +473,6 @@ static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_le
         return;
     }
 
-    int domain = (af == AF_INET6) ? AF_INET6 : AF_INET;
     int fd = socket(domain, SOCK_RAW, proto);
     if (fd < 0) {
         ps_error("priv_worker: socket() failed: %s", strerror(errno));
@@ -319,8 +483,9 @@ static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_le
     /* Enlarge the receive buffer. Under high trace concurrency (many jobs x windowed sends) a burst of
      * time-exceeded/echo replies can overflow the small default rcvbuf, dropping replies -> false-silent
      * hops -> failures that ONLY appear under concurrency (single-thread trickles in fine). The priv worker
-     * runs as root, so SO_RCVBUFFORCE bypasses net.core.rmem_max; fall back to SO_RCVBUF. Best-effort. */
-    {
+     * runs as root, so SO_RCVBUFFORCE bypasses net.core.rmem_max; fall back to SO_RCVBUF. Best-effort.
+     * Send-only sockets are never read, so they keep the default. */
+    if (!(req.flags & PS_RAW_F_SEND_ONLY)) {
         int rcvbuf = 16 * 1024 * 1024; /* 16 MB */
         int forced = -1;
 #ifdef SO_RCVBUFFORCE
@@ -362,12 +527,19 @@ static void handle_create_raw_socket(const uint8_t *payload, uint32_t payload_le
 #endif
     }
 
-    g_raw[slot].fd     = fd;
-    g_raw[slot].active = 1;
-    g_raw[slot].af     = domain;
-    g_raw[slot].proto  = proto;
+    apply_receive_filters(fd, domain, proto, &req);
+    if (!(req.flags & PS_RAW_F_SEND_ONLY)) enable_rx_timestamps(fd);
 
-    ps_info("priv_worker: created raw socket handle %d (af=%d proto=%d)", slot, af, proto);
+    g_raw[slot].fd        = fd;
+    g_raw[slot].active    = 1;
+    g_raw[slot].af        = domain;
+    g_raw[slot].proto     = proto;
+    g_raw[slot].refs      = 1;
+    g_raw[slot].shared    = shareable;
+    g_raw[slot].send_only = (req.flags & PS_RAW_F_SEND_ONLY) != 0;
+
+    ps_info("priv_worker: created raw socket handle %d (af=%d proto=%d flags=0x%02x)",
+            slot, af, proto, req.flags);
     send_response(PS_OP_CREATE_RAW_SOCKET, PS_STATUS_OK, (uint16_t)slot, NULL, 0);
 }
 
@@ -377,9 +549,13 @@ static void handle_close_raw_socket(uint16_t handle_id)
         send_response(PS_OP_CLOSE_RAW_SOCKET, PS_STATUS_BAD_HANDLE, handle_id, NULL, 0);
         return;
     }
+    if (--g_raw[handle_id].refs > 0) {   /* shared ICMP socket still in use */
+        send_response(PS_OP_CLOSE_RAW_SOCKET, PS_STATUS_OK, handle_id, NULL, 0);
+        return;
+    }
     close(g_raw[handle_id].fd);
+    memset(&g_raw[handle_id], 0, sizeof(g_raw[handle_id]));
     g_raw[handle_id].fd     = -1;
-    g_raw[handle_id].active = 0;
     ps_info("priv_worker: closed raw socket handle %d", handle_id);
     send_response(PS_OP_CLOSE_RAW_SOCKET, PS_STATUS_OK, handle_id, NULL, 0);
 }
@@ -437,13 +613,16 @@ static void handle_send_raw(uint16_t handle_id,
     }
 
     ssize_t sent = sendto(fd, pkt, pkt_len, 0, dest, (socklen_t)dest_len);
+    /* Send time for the RTT, taken right after the packet left (the agent
+     * stamping before the pipe round trip added its latency to every RTT). */
+    uint64_t tx = wall_now_usec();
     if (sent < 0) {
         ps_error("priv_worker: sendto failed: %s", strerror(errno));
         send_response(PS_OP_SEND_RAW, PS_STATUS_SEND_FAILED, handle_id, NULL, 0);
         return;
     }
 
-    send_response(PS_OP_SEND_RAW, PS_STATUS_OK, handle_id, NULL, 0);
+    send_response(PS_OP_SEND_RAW, PS_STATUS_OK, handle_id, (const uint8_t *)&tx, PS_SEND_RAW_ACK_LEN);
 }
 
 /* ------------------------------------------------------------------ */
@@ -495,11 +674,13 @@ static int run_loop(void)
         }
 #endif
 
-        /* Raw socket fds */
+        /* Raw socket fds (send-only sockets are never read). raw_slot_of[]
+         * maps each poll entry back to its slot. */
         int raw_fd_start = nfds;
-        (void)raw_fd_start;
+        int raw_slot_of[PS_MAX_RAW_HANDLES];
         for (int i = 0; i < PS_MAX_RAW_HANDLES; i++) {
-            if (!g_raw[i].active) continue;
+            if (!g_raw[i].active || g_raw[i].send_only) continue;
+            raw_slot_of[nfds - raw_fd_start] = i;
             fds[nfds].fd      = g_raw[i].fd;
             fds[nfds].events  = POLLIN;
             fds[nfds].revents = 0;
@@ -593,54 +774,49 @@ static int run_loop(void)
         }
 #endif
 
-        /* Check raw socket fds for incoming data (e.g. ICMP responses) */
-        int raw_idx = 1;
-#ifdef HAVE_PCAP
-        /* Offset by however many pcap fds we added */
-        for (int i = 0; i < PS_MAX_PCAP_HANDLES; i++) {
-            if (!g_pcap[i].active) continue;
-            if (pcap_get_selectable_fd(g_pcap[i].handle) >= 0) raw_idx++;
-        }
-#endif
-        for (int i = 0; i < PS_MAX_RAW_HANDLES; i++) {
-            if (!g_raw[i].active) continue;
+        /* Check raw socket fds for incoming data (e.g. ICMP responses). A
+         * burst is drained (bounded) per wake-up so the kernel queue does not
+         * overflow between polls. Replies are priority frames: queued, not
+         * dropped, while the brain is briefly backed up. */
+        for (int pi = raw_fd_start; pi < nfds; pi++) {
+            if (!(fds[pi].revents & POLLIN)) continue;
+            const int i = raw_slot_of[pi - raw_fd_start];
+            if (!g_raw[i].active) continue;     /* closed by a command above */
 
-            if (raw_idx < nfds && (fds[raw_idx].revents & POLLIN)) {
+            for (int burst = 0; burst < 32; burst++) {
+                /* recv_buf leaves room for the v6 synthetic header in front. */
                 uint8_t recv_buf[65536];
-                ssize_t n;
+                uint8_t *data = recv_buf + PS_PRIV_V6_SYNTH_HDR_LEN;
+                struct sockaddr_in6 from;
+                memset(&from, 0, sizeof(from));
+                union { struct cmsghdr align; uint8_t buf[256]; } ctl;
+                struct iovec iov = { data, sizeof(recv_buf) - PS_PRIV_V6_SYNTH_HDR_LEN };
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_name       = &from;
+                msg.msg_namelen    = sizeof(from);
+                msg.msg_iov        = &iov;
+                msg.msg_iovlen     = 1;
+                msg.msg_control    = ctl.buf;
+                msg.msg_controllen = sizeof(ctl.buf);
+                ssize_t n = recvmsg(g_raw[i].fd, &msg, MSG_DONTWAIT);
+                if (n <= 0) break;   /* drained (EAGAIN) or error */
+                uint64_t rx = rx_stamp_from_cmsg(&msg);
+                if (rx == 0) rx = wall_now_usec();
+                const uint8_t *out = data;
                 if (g_raw[i].af == AF_INET6) {
                     /* No IPv6 header is delivered on v6 raw sockets: take the
-                     * sender from recvfrom and prefix a synthetic header so
-                     * modules can report the hop address (review H9). */
-                    struct sockaddr_in6 from;
-                    socklen_t fl = sizeof(from);
-                    memset(&from, 0, sizeof(from));
-                    n = recvfrom(g_raw[i].fd, recv_buf + PS_PRIV_V6_SYNTH_HDR_LEN,
-                                 sizeof(recv_buf) - PS_PRIV_V6_SYNTH_HDR_LEN, 0,
-                                 (struct sockaddr *)&from, &fl);
-                    if (n > 0) {
-                        ps_priv_build_v6_synth_hdr(recv_buf, &from.sin6_addr,
-                                                   (uint8_t)g_raw[i].proto,
-                                                   (uint16_t)n);
-                        n += PS_PRIV_V6_SYNTH_HDR_LEN;
-                    }
-                } else {
-                    n = recv(g_raw[i].fd, recv_buf, sizeof(recv_buf), 0);
+                     * sender from the source address and prefix a synthetic
+                     * header so modules can report the hop (review H9). */
+                    ps_priv_build_v6_synth_hdr(recv_buf, &from.sin6_addr,
+                                               (uint8_t)g_raw[i].proto, (uint16_t)n);
+                    out = recv_buf;
+                    n += PS_PRIV_V6_SYNTH_HDR_LEN;
                 }
-                if (n > 0) {
-                    uint64_t ts_usec = 0; /* No timestamp for raw sockets */
-                    size_t out_n = ps_priv_encode_response(
-                        pkt_buf, sizeof(pkt_buf),
-                        PS_OP_RAW_RESPONSE, PS_STATUS_OK, (uint16_t)i,
-                        recv_buf, (uint32_t)n);
-                    if (out_n > 0) {
-                        (void)ts_usec;
-                        /* Lossy: dropped whole if the brain is backed up */
-                        if (send_data_frame(pkt_buf, out_n) < 0) return -1;
-                    }
-                }
+                size_t out_n = ps_priv_encode_raw_response(
+                    pkt_buf, sizeof(pkt_buf), (uint16_t)i, rx, out, (uint32_t)n);
+                if (out_n > 0 && send_priority_frame(pkt_buf, out_n) < 0) return -1;
             }
-            raw_idx++;
         }
     }
     return 0;
@@ -671,6 +847,7 @@ int main(int argc, char **argv)
 
     g_brain_fd = fd;
     ps_frame_writer_init(&g_out, fd, g_tail, sizeof(g_tail));
+    ps_frame_writer_set_priority_buffer(&g_out, g_prio, sizeof(g_prio));
 
     /* Non-blocking brain fd: data frames are never waited for (dropped whole
      * or finished from the poll loop), so a busy brain cannot stall capture.

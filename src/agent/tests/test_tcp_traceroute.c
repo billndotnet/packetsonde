@@ -23,6 +23,7 @@
 
 /* Pull in the implementation */
 #include "../src/modules/tcp_traceroute.c"
+#include "trace_engine.h"
 
 /* ------------------------------------------------------------------ */
 /* Test framework                                                       */
@@ -58,7 +59,7 @@ static void test_tcp_checksum(void)
 
     const char *SRC_IP = "192.168.1.100";
     const char *DST_IP = "93.184.216.34";  /* example.com */
-    const uint16_t SRC_PORT = TCP_TR_BASE_SRC_PORT;
+    const uint16_t SRC_PORT = TCP_TR_SRC_PORT_LO;
     const uint16_t DST_PORT = 443;
     const uint32_t SEQ_NUM  = 1;
 
@@ -135,7 +136,7 @@ static void test_parse_icmp_time_exceeded_with_tcp(void)
 
     const int     HOP_NUM   = 7;
     const int     JOB_IDX   = 2;
-    const uint16_t SRC_PORT = (uint16_t)(TCP_TR_BASE_SRC_PORT + JOB_IDX);
+    const uint16_t SRC_PORT = (uint16_t)(TCP_TR_SRC_PORT_LO + JOB_IDX);
     const uint16_t DST_PORT = 443;
     const char *ROUTER_IP   = "10.0.0.1";
     const char *OUR_IP      = "192.168.1.5";
@@ -206,7 +207,7 @@ static void test_parse_synack_response(void)
     printf("test_parse_synack_response:\n");
 
     const int     JOB_IDX   = 1;
-    const uint16_t OUR_PORT = (uint16_t)(TCP_TR_BASE_SRC_PORT + JOB_IDX);
+    const uint16_t OUR_PORT = (uint16_t)(TCP_TR_SRC_PORT_LO + JOB_IDX);
     const uint16_t DST_PORT = 443;
     const char *TARGET_IP   = "93.184.216.34";
 
@@ -258,7 +259,7 @@ static void test_parse_rst_response(void)
     printf("test_parse_rst_response:\n");
 
     const int     JOB_IDX   = 0;
-    const uint16_t OUR_PORT = (uint16_t)(TCP_TR_BASE_SRC_PORT + JOB_IDX);
+    const uint16_t OUR_PORT = (uint16_t)(TCP_TR_SRC_PORT_LO + JOB_IDX);
     const uint16_t DST_PORT = 80;
     const char *TARGET_IP   = "192.0.2.1";
 
@@ -380,9 +381,24 @@ static struct { char ch[64]; char json[1024]; } g_tpub[TFAKE_MAX];
 static int g_tpub_n, g_thandle;
 static uint8_t g_last_pkt[64];
 static int t_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return g_thandle++; }
+#define TSENT_MAX 512
+static struct { uint8_t ttl; uint16_t sport; uint32_t seq; } g_tsent[TSENT_MAX];
+static int g_tsent_n;
 static int t_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
                       const uint8_t *pkt, uint32_t len)
-{ (void)c; (void)h; (void)ttl; (void)d; if (len <= sizeof(g_last_pkt)) memcpy(g_last_pkt, pkt, len); return 0; }
+{
+    (void)c; (void)h; (void)d;
+    if (len <= sizeof(g_last_pkt)) memcpy(g_last_pkt, pkt, len);
+    if (len >= 40 && g_tsent_n < TSENT_MAX) {
+        uint16_t sp; uint32_t sq;
+        memcpy(&sp, pkt + 20, 2); memcpy(&sq, pkt + 24, 4);
+        g_tsent[g_tsent_n].ttl = ttl;
+        g_tsent[g_tsent_n].sport = ntohs(sp);
+        g_tsent[g_tsent_n].seq = ntohl(sq);
+        g_tsent_n++;
+    }
+    return 0;
+}
 static int t_publish(ps_module_ctx_t *c, const char *ch, const char *json, uint32_t n)
 {
     (void)c;
@@ -426,17 +442,17 @@ static void test_synack_validation(void)
     struct tcp_trace_job *j = &st->jobs[0];
     CHECK(j->active && j->src4.s_addr != 0, "synack: source address learned");
     CHECK(verify_wire_tcp_checksum(g_last_pkt), "synack: SYN sent with valid checksum");
-    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint16_t port = j->src_port;
 
     uint8_t pkt[64];
     /* RST|ACK from a third party to our port: ignored. */
     uint32_t n = mk_tcp_reply(pkt, "198.51.100.9", port, TCP_FLAG_RST | TCP_FLAG_ACK, 2);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
-    CHECK(j->active && !j->reached, "synack: RST from non-destination ignored");
+    CHECK(j->active && !j->tr.reached, "synack: RST from non-destination ignored");
     /* SYN-ACK from destination with wrong ack: ignored. */
     n = mk_tcp_reply(pkt, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 77);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
-    CHECK(j->active && !j->reached, "synack: wrong ack ignored");
+    CHECK(j->active && !j->tr.reached, "synack: wrong ack ignored");
     /* SYN-ACK from destination acking seq (=hop 1) + 1: reached. */
     n = mk_tcp_reply(pkt, "127.0.0.1", port, TCP_FLAG_SYN | TCP_FLAG_ACK, 2);
     tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
@@ -465,7 +481,7 @@ static void test_tcp_unreachable_ends_trace(void)
     r.max_hops = 30; r.af = 4; r.tcp_port = 443;
     tcp_tr_on_job(&ctx, &r);
     struct tcp_trace_job *j = &st->jobs[0];
-    uint16_t port = (uint16_t)(TCP_TR_BASE_SRC_PORT + j->job_index);
+    uint16_t port = j->src_port;
 
     uint8_t pkt[56]; memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
@@ -488,6 +504,191 @@ static void test_tcp_unreachable_ends_trace(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* ------------------------------------------------------------------ */
+/* Engine port (review Goal 2 item 9) and stable flows (item 10)        */
+/* ------------------------------------------------------------------ */
+
+static uint64_t g_tnow;
+static uint64_t t_clock(void) { return g_tnow; }
+static void tctx_init(ps_module_ctx_t *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->create_raw_socket = t_create_raw; ctx->send_raw = t_send_raw; ctx->publish = t_publish;
+    g_tpub_n = g_thandle = g_tsent_n = 0;
+    setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    g_tnow = ps_platform_now_usec();
+    ps_tr_set_clock(t_clock);
+    ps_tr_pace_reset();
+}
+static void tadvance(ps_module_ctx_t *c, uint64_t ms)
+{
+    for (uint64_t t = 0; t < ms; t += 10) { g_tnow += 10000; tcp_tr_tick(c, g_tnow); }
+}
+static int tcount(const char *ch, const char *needle)
+{
+    int n = 0;
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, ch) == 0 && (!needle || strstr(g_tpub[i].json, needle))) n++;
+    return n;
+}
+static int tsent_for_ttl(int ttl)
+{
+    int n = 0;
+    for (int i = 0; i < g_tsent_n; i++) if (g_tsent[i].ttl == ttl) n++;
+    return n;
+}
+static struct ps_job tjobreq(const char *id, const char *dst, int port)
+{
+    struct ps_job r; memset(&r, 0, sizeof(r));
+    snprintf(r.job_id, sizeof(r.job_id), "%s", id);
+    snprintf(r.destination, sizeof(r.destination), "%s", dst);
+    snprintf(r.method, sizeof(r.method), "tcp");
+    r.max_hops = 30; r.af = 4; r.tcp_port = port;
+    return r;
+}
+static struct tcp_trace_job *tjob(struct tcp_tr_state *st, const char *id)
+{
+    for (int i = 0; i < TCP_TR_MAX_JOBS; i++)
+        if (st->jobs[i].active && strcmp(st->jobs[i].job_id, id) == 0) return &st->jobs[i];
+    return NULL;
+}
+/* ICMP error from `router` quoting our SYN (src port, seq) to `target`. */
+static uint32_t mk_icmp_quote(uint8_t *pkt, const char *router, const char *target,
+                              uint8_t type, uint8_t code, uint16_t sport, uint32_t seq)
+{
+    memset(pkt, 0, 56);
+    pkt[0] = 0x45; pkt[9] = IPPROTO_ICMP;
+    struct in_addr a; inet_pton(AF_INET, router, &a); memcpy(pkt + 12, &a, 4);
+    pkt[20] = type; pkt[21] = code;
+    pkt[28] = 0x45; pkt[37] = IPPROTO_TCP;
+    inet_pton(AF_INET, target, &a); memcpy(pkt + 44, &a, 4);
+    uint16_t sp = htons(sport), dp = htons(443); uint32_t sq = htonl(seq);
+    memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2); memcpy(pkt + 52, &sq, 4);
+    return 56;
+}
+
+/* TTLs 4 at a time, one SYN each; silent TTLs retried with the attempt in
+ * the sequence number; a late reply becomes a correction. */
+static void test_tcp_windowed_retry_late(void)
+{
+    printf("test_tcp_windowed_retry_late:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("W", "192.0.2.40", 443);
+    CHECK(tcp_tr_on_job(&ctx, &r) == 0, "tcp window: job starts");
+    tadvance(&ctx, 100);
+    struct tcp_trace_job *j = tjob(st, "W");
+    int ok = g_tsent_n == 4;
+    for (int k = 0; k < g_tsent_n; k++)
+        if (g_tsent[k].seq != g_tsent[k].ttl || g_tsent[k].sport != j->src_port) ok = 0;
+    CHECK(ok, "tcp window: one SYN per TTL 1-4, seq = TTL, job source port");
+
+    uint8_t pkt[64];
+    for (int t = 1; t <= 4; t++) {
+        if (t == 3) continue;
+        uint32_t n = mk_icmp_quote(pkt, "10.4.0.1", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
+        tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    }
+    tadvance(&ctx, 500);
+    uint32_t last3 = 0;
+    for (int k = 0; k < g_tsent_n; k++) if (g_tsent[k].ttl == 3) last3 = g_tsent[k].seq;
+    CHECK(tsent_for_ttl(3) == 2 && last3 == ((1u << 8) | 3u),
+          "tcp retry: silent TTL 3 re-sent with attempt 1 in the sequence number");
+    CHECK(tsent_for_ttl(1) == 1, "tcp retry: answered TTL not re-sent");
+    tadvance(&ctx, 2500);
+    CHECK(tcount("traceroute.hop", "\"hop_number\":4") == 1 &&
+          tcount("traceroute.hop", "\"hop_number\":3,\"address\":\"\"") == 1,
+          "tcp retry: hops up to 4 published, TTL 3 silent");
+    uint32_t n = mk_icmp_quote(pkt, "10.4.0.3", "192.0.2.40", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 3);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    CHECK(tcount("traceroute.hop", "\"hop_number\":3,\"address\":\"10.4.0.3\"") == 1 &&
+          tcount("traceroute.hop", "\"correction\":true") == 1, "tcp late: correction published");
+
+    tcp_tr_shutdown(&ctx);
+}
+
+/* A SYN-ACK acknowledging the SYN for TTL 6 means the destination is at 6;
+ * the trace completes once TTL 5 in front of it has answered. */
+static void test_tcp_synack_completes(void)
+{
+    printf("test_tcp_synack_completes:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("R", "192.0.2.42", 443);
+    tcp_tr_on_job(&ctx, &r);
+    tadvance(&ctx, 100);
+    struct tcp_trace_job *j = tjob(st, "R");
+    uint8_t pkt[64];
+    uint32_t n;
+    for (int t = 1; t <= 4; t++) {
+        n = mk_icmp_quote(pkt, "10.4.2.1", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, (uint32_t)t);
+        tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    }
+    tadvance(&ctx, 150);                                  /* TTLs 5-8 out */
+    uint32_t m = mk_tcp_reply(pkt, "192.0.2.42", j->src_port, TCP_FLAG_SYN | TCP_FLAG_ACK, 6u + 1u);
+    tcp_tr_on_response(&ctx, pkt, m, 0, st->tcp_sock4);
+    CHECK(tcount("traceroute.complete", NULL) == 0, "tcp reach: waits for TTL 5 in front of the destination");
+    n = mk_icmp_quote(pkt, "10.4.2.5", "192.0.2.42", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 5);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    CHECK(tcount("traceroute.complete", "\"reached_destination\":true") == 1 &&
+          tcount("traceroute.complete", "\"hop_count\":6") == 1, "tcp reach: SYN-ACK for TTL 6 completes at 6");
+    CHECK(tcount("traceroute.hop", NULL) == 6, "tcp reach: nothing published past the destination");
+    tcp_tr_shutdown(&ctx);
+}
+
+/* A firewalled tail stops on the dead gap. */
+static void test_tcp_dead_gap(void)
+{
+    printf("test_tcp_dead_gap:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("G", "192.0.2.41", 443);
+    tcp_tr_on_job(&ctx, &r);
+    struct tcp_trace_job *j = tjob(st, "G");
+    uint8_t pkt[64];
+    uint32_t n = mk_icmp_quote(pkt, "10.4.1.1", "192.0.2.41", ICMP_TYPE_TIME_EXCEEDED, 0, j->src_port, 1);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    tadvance(&ctx, 20000);
+    CHECK(tcount("traceroute.complete", "\"reason\":\"dead_gap\"") == 1 &&
+          tcount("traceroute.complete", "\"hop_count\":13") == 1, "tcp deadgap: stops after 12 silent hops");
+    CHECK(tsent_for_ttl(20) == 0, "tcp deadgap: did not walk on to max_hops");
+    tcp_tr_shutdown(&ctx);
+}
+
+/* Review Goal 2 item 10: the source port (and so the ECMP flow) depends on
+ * the destination, not on the job slot, so re-traces follow the same path. */
+static void test_tcp_stable_source_port(void)
+{
+    printf("test_tcp_stable_source_port:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job filler = tjobreq("F", "198.51.100.200", 443);
+    tcp_tr_on_job(&ctx, &filler);                 /* occupies slot 0 */
+    struct ps_job a = tjobreq("A", "192.0.2.42", 443);
+    tcp_tr_on_job(&ctx, &a);
+    uint16_t pa = tjob(st, "A")->src_port;
+    CHECK(pa >= TCP_TR_SRC_PORT_LO && pa <= TCP_TR_SRC_PORT_HI, "tcp flow: port in the module's range");
+    struct ps_job a2 = tjobreq("A2", "192.0.2.42", 443);
+    tcp_tr_on_job(&ctx, &a2);
+    CHECK(tjob(st, "A2")->src_port != pa, "tcp flow: concurrent trace to the same target gets its own port");
+    tcp_tr_shutdown(&ctx);
+
+    tctx_init(&ctx);                              /* later, nothing else running */
+    tcp_tr_init(&ctx);
+    st = ctx.userdata;
+    struct ps_job again = tjobreq("A3", "192.0.2.42", 443);
+    tcp_tr_on_job(&ctx, &again);
+    CHECK(tjob(st, "A3")->src_port == pa, "tcp flow: re-trace of the same target uses the same port");
+    struct ps_job other = tjobreq("B", "192.0.2.43", 443);
+    tcp_tr_on_job(&ctx, &other);
+    CHECK(tjob(st, "B")->src_port != pa, "tcp flow: another target gets another port");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -501,6 +702,10 @@ int main(void)
     test_learn_src_loopback();
     test_synack_validation();
     test_tcp_unreachable_ends_trace();
+    test_tcp_windowed_retry_late();
+    test_tcp_synack_completes();
+    test_tcp_dead_gap();
+    test_tcp_stable_source_port();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

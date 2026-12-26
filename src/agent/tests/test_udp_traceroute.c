@@ -21,6 +21,7 @@
 
 /* Pull in the implementation */
 #include "../src/modules/udp_traceroute.c"
+#include "trace_engine.h"
 
 /* ------------------------------------------------------------------ */
 /* Test framework                                                       */
@@ -59,7 +60,7 @@ static void test_parse_time_exceeded_with_udp(void)
     const char  *ROUTER_IP = "10.0.0.1";
     const char  *OUR_IP    = "192.168.1.100";
     const char  *TARGET_IP = "8.8.8.8";
-    const uint16_t EXPECTED_DST_PORT = (uint16_t)(UDP_TR_BASE_DST_PORT + HOP_NUM);
+    const uint16_t EXPECTED_DST_PORT = (uint16_t)(UDP_TR_DST_PORT + HOP_NUM);
 
     uint8_t pkt[56];
     memset(pkt, 0, sizeof(pkt));
@@ -109,7 +110,7 @@ static void test_parse_time_exceeded_with_udp(void)
           "parse_time_exceeded_udp: dst_port == 33434 + hop");
 
     /* Verify hop number extracted from dst_port */
-    int extracted_hop = (int)(res.dst_port - UDP_TR_BASE_DST_PORT);
+    int extracted_hop = (int)(res.dst_port - UDP_TR_DST_PORT);
     CHECK(extracted_hop == HOP_NUM,
           "parse_time_exceeded_udp: extracted hop matches expected hop number");
 
@@ -140,7 +141,7 @@ static void test_parse_port_unreachable(void)
     const int    HOP_NUM   = 10;
     const char  *TARGET_IP = "8.8.8.8";
     const char  *OUR_IP    = "192.168.1.100";
-    const uint16_t EXPECTED_DST_PORT = (uint16_t)(UDP_TR_BASE_DST_PORT + HOP_NUM);
+    const uint16_t EXPECTED_DST_PORT = (uint16_t)(UDP_TR_DST_PORT + HOP_NUM);
 
     uint8_t pkt[56];
     memset(pkt, 0, sizeof(pkt));
@@ -278,18 +279,28 @@ static void test_wrong_icmp_type_rejected(void)
 #define FAKE_MAX_PUB 128
 static struct { char channel[64]; char json[1024]; } g_pub[FAKE_MAX_PUB];
 static int g_pub_n, g_next_handle;
-static uint16_t g_sent_src_port[16];
+#define USENT_MAX 1024
+static struct { uint16_t sport, dport, ulen; uint8_t ttl; } g_sent[USENT_MAX];
 static int g_sent_n;
+static uint64_t g_now;
+static uint64_t fake_clock(void) { return g_now; }
 
 static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
 { (void)c; (void)af; (void)proto; return g_next_handle++; }
 static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
                          const uint8_t *pkt, uint32_t len)
 {
-    (void)c; (void)h; (void)ttl; (void)d;
-    if (len >= 22 && g_sent_n < 16) {
-        uint16_t sp; memcpy(&sp, pkt + 20, 2);
-        g_sent_src_port[g_sent_n++] = ntohs(sp);
+    (void)c; (void)h;
+    /* v4 probes carry an IP header (IP_HDRINCL); v6 probes start at UDP. */
+    const uint8_t *udp = (d->sa_family == AF_INET6) ? pkt : pkt + 20;
+    if ((uint32_t)(udp - pkt) + 8 <= len && g_sent_n < USENT_MAX) {
+        uint16_t sp, dp, ul;
+        memcpy(&sp, udp, 2); memcpy(&dp, udp + 2, 2); memcpy(&ul, udp + 4, 2);
+        g_sent[g_sent_n].sport = ntohs(sp);
+        g_sent[g_sent_n].dport = ntohs(dp);
+        g_sent[g_sent_n].ulen  = ntohs(ul);
+        g_sent[g_sent_n].ttl   = ttl;
+        g_sent_n++;
     }
     return 0;
 }
@@ -312,6 +323,24 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     c->publish  = fake_publish;
     g_pub_n = g_next_handle = g_sent_n = 0;
     setenv("PS_TRACEROUTE_RDNS", "off", 1);
+    g_now = ps_platform_now_usec();
+    ps_tr_set_clock(fake_clock);
+    ps_tr_pace_reset();
+}
+static void advance(ps_module_ctx_t *c, uint64_t ms)
+{
+    for (uint64_t t = 0; t < ms; t += 10) { g_now += 10000; udp_tr_tick(c, g_now); }
+}
+static int sent_for_ttl(int ttl)
+{
+    int n = 0;
+    for (int i = 0; i < g_sent_n; i++) if (g_sent[i].ttl == ttl) n++;
+    return n;
+}
+static int last_ulen_for_ttl(int ttl)
+{
+    for (int i = g_sent_n - 1; i >= 0; i--) if (g_sent[i].ttl == ttl) return g_sent[i].ulen;
+    return 0;
 }
 static int count_pub(const char *ch, const char *needle)
 {
@@ -340,6 +369,15 @@ static uint32_t make_reply_v4(uint8_t *pkt, const char *router, const char *targ
     memcpy(pkt + 48, &sp, 2); memcpy(pkt + 50, &dp, 2);
     return 56;
 }
+/* Same, quoting a UDP length. */
+static uint32_t make_reply_v4_len(uint8_t *pkt, const char *router, const char *target,
+                                  uint8_t type, uint8_t code, uint16_t sport, uint16_t dport,
+                                  uint16_t ulen)
+{
+    uint32_t n = make_reply_v4(pkt, router, target, type, code, sport, dport);
+    uint16_t ul = htons(ulen); memcpy(pkt + 52, &ul, 2);
+    return n;
+}
 static struct ps_job ujobreq(const char *id, const char *dst)
 {
     struct ps_job j; memset(&j, 0, sizeof(j));
@@ -361,31 +399,91 @@ static void test_concurrent_jobs_demux(void)
     CHECK(udp_tr_on_job(&ctx, &ra) == 0 && udp_tr_on_job(&ctx, &rb) == 0, "udp demux: both start");
     struct udp_trace_job *a = ujob(st, "A"), *b = ujob(st, "B");
     CHECK(a->src_port != b->src_port, "udp demux: distinct source ports");
-    CHECK(g_sent_n >= 6 && g_sent_src_port[0] == a->src_port && g_sent_src_port[3] == b->src_port,
+    CHECK(g_sent_n == 2 && g_sent[0].sport == a->src_port && g_sent[1].sport == b->src_port,
           "udp demux: probes carry the per-job source port");
 
     /* B's hop-1 reply arrives first: it must go to B, not to A (lower slot). */
     uint8_t pkt[64];
-    uint32_t n = make_reply_v4(pkt, "10.9.9.9", "198.51.100.20", ICMP_TYPE_TIME_EXCEEDED, 0,
-                               b->src_port, UDP_TR_BASE_DST_PORT + 1);
+    uint32_t n = make_reply_v4_len(pkt, "10.9.9.9", "198.51.100.20", ICMP_TYPE_TIME_EXCEEDED, 0,
+                                   b->src_port, UDP_TR_DST_PORT, udp_tr_len(1, 0));
     udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
-    CHECK(a->cur_hop == 1, "udp demux: A not advanced by B's reply");
-    CHECK(b->cur_hop == 2, "udp demux: B advanced by its reply");
-    CHECK(count_pub("traceroute.hop", "\"job_id\":\"B\"") == 1 &&
-          count_pub("traceroute.hop", "\"job_id\":\"A\"") == 0, "udp demux: hop published under B");
+    CHECK(!a->tr.hops[1].replied, "udp demux: A not credited with B's reply");
+    CHECK(b->tr.hops[1].replied && strcmp(b->tr.hops[1].addr, "10.9.9.9") == 0,
+          "udp demux: B recorded its reply");
 
     /* Right port but wrong quoted destination: ignored. */
-    n = make_reply_v4(pkt, "10.9.9.8", "203.0.113.1", ICMP_TYPE_TIME_EXCEEDED, 0,
-                      a->src_port, UDP_TR_BASE_DST_PORT + 1);
+    n = make_reply_v4_len(pkt, "10.9.9.8", "203.0.113.1", ICMP_TYPE_TIME_EXCEEDED, 0,
+                          a->src_port, UDP_TR_DST_PORT, udp_tr_len(1, 0));
     udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
-    CHECK(a->cur_hop == 1, "udp demux: foreign destination ignored");
+    CHECK(!a->tr.hops[1].replied, "udp demux: foreign destination ignored");
+    CHECK(a->tr.max_hops == 40, "udp demux: max_hops above 30 honoured");
+    udp_tr_shutdown(&ctx);
+}
 
-    /* Hops beyond 30 are accepted when max_hops allows (was hard-capped at 30). */
-    a->cur_hop = 35;
-    n = make_reply_v4(pkt, "10.9.9.7", "192.0.2.10", ICMP_TYPE_TIME_EXCEEDED, 0,
-                      a->src_port, UDP_TR_BASE_DST_PORT + 35);
+/* Review Goal 2 item 9: UDP probes TTLs 4 at a time (one probe each, not 3
+ * identical ones), retries silent TTLs with the attempt in the UDP length (on
+ * the same flow),
+ * and publishes late replies as corrections. */
+static void test_udp_windowed_retry_late(void)
+{
+    printf("test_udp_windowed_retry_late:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("W", "192.0.2.30");
+    udp_tr_on_job(&ctx, &r);
+    advance(&ctx, 100);
+    struct udp_trace_job *j = ujob(st, "W");
+    CHECK(g_sent_n == 4, "udp window: one probe for each of TTLs 1-4");
+    int ok = 1;
+    for (int k = 0; k < g_sent_n; k++)
+        if (g_sent[k].dport != UDP_TR_DST_PORT || g_sent[k].sport != j->src_port ||
+            g_sent[k].ulen != 12 + (g_sent[k].ttl - 1) * PS_TR_MAX_ATTEMPTS) ok = 0;
+    CHECK(ok, "udp window: one flow (fixed ports) for every TTL, TTL in the UDP length");
+
+    uint8_t pkt[64];
+    for (int t = 1; t <= 4; t++) {
+        if (t == 3) continue;
+        uint32_t n = make_reply_v4_len(pkt, "10.3.0.1", "192.0.2.30", ICMP_TYPE_TIME_EXCEEDED, 0,
+                                       j->src_port, UDP_TR_DST_PORT, udp_tr_len(t, 0));
+        udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    }
+    advance(&ctx, 500);
+    CHECK(sent_for_ttl(3) == 2 && last_ulen_for_ttl(3) == udp_tr_len(3, 1) &&
+          g_sent[g_sent_n - 1].dport == UDP_TR_DST_PORT,
+          "udp retry: silent TTL 3 re-sent on the same flow, attempt 1 in the UDP length");
+    CHECK(sent_for_ttl(1) == 1, "udp retry: answered TTL not re-sent");
+    advance(&ctx, 2500);
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":4") == 1 &&
+          count_pub("traceroute.hop", "\"hop_number\":3,\"address\":\"\"") == 1, "udp retry: hops up to 4 published, TTL 3 silent");
+
+    uint32_t n = make_reply_v4_len(pkt, "10.3.0.3", "192.0.2.30", ICMP_TYPE_TIME_EXCEEDED, 0,
+                                   j->src_port, UDP_TR_DST_PORT, udp_tr_len(3, 0));
     udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
-    CHECK(a->cur_hop == 36, "udp demux: hop 35 accepted with max_hops=40");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3,\"address\":\"10.3.0.3\"") == 1 &&
+          count_pub("traceroute.hop", "\"correction\":true") == 1, "udp late: correction published");
+    udp_tr_shutdown(&ctx);
+}
+
+/* Review Goal 2 item 9: a firewalled tail stops after the dead gap instead
+ * of walking to max_hops at 3 s per hop. */
+static void test_udp_dead_gap(void)
+{
+    printf("test_udp_dead_gap:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("G", "192.0.2.31");
+    udp_tr_on_job(&ctx, &r);
+    struct udp_trace_job *j = ujob(st, "G");
+    uint8_t pkt[64];
+    uint32_t n = make_reply_v4_len(pkt, "10.3.1.1", "192.0.2.31", ICMP_TYPE_TIME_EXCEEDED, 0,
+                                   j->src_port, UDP_TR_DST_PORT, udp_tr_len(1, 0));
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    advance(&ctx, 20000);
+    CHECK(count_pub("traceroute.complete", "\"reason\":\"dead_gap\"") == 1, "udp deadgap: stopped on the dead gap");
+    CHECK(count_pub("traceroute.complete", "\"hop_count\":13") == 1, "udp deadgap: after 12 silent hops");
+    CHECK(sent_for_ttl(20) == 0, "udp deadgap: did not walk on to max_hops");
     udp_tr_shutdown(&ctx);
 }
 
@@ -400,8 +498,8 @@ static void test_unreachable_ends_udp_trace(void)
     udp_tr_on_job(&ctx, &r);
     struct udp_trace_job *j = ujob(st, "U");
     uint8_t pkt[64];
-    uint32_t n = make_reply_v4(pkt, "10.1.1.1", "192.0.2.77", ICMP_TYPE_DEST_UNREACHABLE, 13,
-                               j->src_port, UDP_TR_BASE_DST_PORT + 1);
+    uint32_t n = make_reply_v4_len(pkt, "10.1.1.1", "192.0.2.77", ICMP_TYPE_DEST_UNREACHABLE, 13,
+                                   j->src_port, UDP_TR_DST_PORT, udp_tr_len(1, 0));
     udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
     CHECK(ujob(st, "U") == NULL, "udp unreach: job finished");
     CHECK(count_pub("traceroute.hop", "\"reply_kind\":\"unreachable\"") == 1, "udp unreach: reply_kind");
@@ -413,8 +511,8 @@ static void test_unreachable_ends_udp_trace(void)
     fake_ctx_init(&ctx); udp_tr_init(&ctx); st = ctx.userdata;
     udp_tr_on_job(&ctx, &r);
     j = ujob(st, "U");
-    n = make_reply_v4(pkt, "192.0.2.77", "192.0.2.77", ICMP_TYPE_DEST_UNREACHABLE, 3,
-                      j->src_port, UDP_TR_BASE_DST_PORT + 1);
+    n = make_reply_v4_len(pkt, "192.0.2.77", "192.0.2.77", ICMP_TYPE_DEST_UNREACHABLE, 3,
+                          j->src_port, UDP_TR_DST_PORT, udp_tr_len(1, 0));
     udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
     CHECK(count_pub("traceroute.complete", "\"reached_destination\":true") == 1, "udp port-unreach: reached");
     CHECK(count_pub("traceroute.complete", "\"reason\":\"reached\"") == 1, "udp port-unreach: reason=reached");
@@ -440,16 +538,69 @@ static void test_ipv6_hop_address_udp(void)
     uint8_t *in6 = icmp + 8;
     in6[0] = 0x60; in6[6] = IPPROTO_UDP;
     struct in6_addr t6; inet_pton(AF_INET6, "2001:db8::77", &t6); memcpy(in6 + 24, &t6, 16);
-    uint16_t sp = htons(j->src_port), dp = htons(UDP_TR_BASE_DST_PORT + 1);
-    memcpy(in6 + 40, &sp, 2); memcpy(in6 + 42, &dp, 2);
+    uint16_t sp = htons(j->src_port), dp = htons(UDP_TR_DST_PORT), ul = htons(udp_tr_len(1, 0));
+    memcpy(in6 + 40, &sp, 2); memcpy(in6 + 42, &dp, 2); memcpy(in6 + 44, &ul, 2);
 
     uint8_t pkt[160];
     struct in6_addr f6; inet_pton(AF_INET6, "2001:db8::1", &f6);
     ps_priv_build_v6_synth_hdr(pkt, &f6, 58, sizeof(icmp));
     memcpy(pkt + PS_PRIV_V6_SYNTH_HDR_LEN, icmp, sizeof(icmp));
     udp_tr_on_response(&ctx, pkt, PS_PRIV_V6_SYNTH_HDR_LEN + sizeof(icmp), 0, st->recv_sock6);
-    CHECK(j->cur_hop == 2, "udp v6: hop 1 accepted");
+    CHECK(j->tr.hops[1].replied, "udp v6: hop 1 accepted");
+    advance(&ctx, 4000);   /* the rest of the window stays silent */
     CHECK(count_pub("traceroute.hop", "\"address\":\"2001:db8::1\"") == 1, "udp v6: hop address published");
+    udp_tr_shutdown(&ctx);
+}
+
+/* One flow per trace: the TTL and the attempt travel in the UDP length, the
+ * only probe field that both stays out of the ECMP hash and comes back intact
+ * in an ICMP quote through NAT / NAT64 (the IP id does not). */
+static void test_udp_length_identifies_probe(void)
+{
+    printf("test_udp_length_identifies_probe:\n");
+    int ok = 1;
+    for (int ttl = 1; ttl <= UDP_TR_MAX_HOPS; ttl++)
+        for (int a = 0; a < PS_TR_MAX_ATTEMPTS; a++) {
+            int t2 = 0, a2 = -1;
+            if (!udp_tr_decode(udp_tr_len(ttl, a), &t2, &a2) || t2 != ttl || a2 != a) ok = 0;
+        }
+    CHECK(ok, "udp length: every (TTL, attempt) round-trips");
+    int t = 0, a = 0;
+    CHECK(!udp_tr_decode(11, &t, &a) && !udp_tr_decode(0, &t, &a), "udp length: too short rejected");
+    CHECK(!udp_tr_decode((uint16_t)(udp_tr_len(UDP_TR_MAX_HOPS, PS_TR_MAX_ATTEMPTS - 1) + 1), &t, &a),
+          "udp length: beyond the last TTL rejected");
+
+    /* The wire: TTL 9 attempt 2 is one packet of exactly that length. */
+    uint8_t buf[512];
+    struct sockaddr_in dst; memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET; inet_pton(AF_INET, "192.0.2.9", &dst.sin_addr);
+    uint32_t n = build_udpv4_probe(buf, sizeof(buf), 9, &dst, 0, 2, 0x5053);
+    uint16_t dp, ul; memcpy(&dp, buf + 22, 2); memcpy(&ul, buf + 24, 2);
+    CHECK(n == 20u + udp_tr_len(9, 2) && ntohs(ul) == udp_tr_len(9, 2) && ntohs(dp) == UDP_TR_DST_PORT,
+          "udp length: v4 probe built with the fixed port and the coded length");
+    n = build_udpv6_probe(buf, sizeof(buf), 64, 0, 2, 0x5053);
+    memcpy(&ul, buf + 4, 2);
+    CHECK(n == udp_tr_len(64, 2) && ntohs(ul) == n, "udp length: v6 probe for the last TTL fits");
+
+    /* A reply whose quoted length is not one of ours is not guessed at. */
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("L", "192.0.2.32");
+    udp_tr_on_job(&ctx, &r);
+    advance(&ctx, 100);
+    struct udp_trace_job *j = ujob(st, "L");
+    uint8_t pkt[64];
+    n = make_reply_v4_len(pkt, "10.3.2.1", "192.0.2.32", ICMP_TYPE_TIME_EXCEEDED, 0,
+                          j->src_port, UDP_TR_DST_PORT, 9);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    int any = 0;
+    for (int k = 1; k <= 4; k++) if (j->tr.hops[k].replied) any = 1;
+    CHECK(!any, "udp length: undecodable quoted length ignored");
+    n = make_reply_v4_len(pkt, "10.3.2.4", "192.0.2.32", ICMP_TYPE_TIME_EXCEEDED, 0,
+                          j->src_port, UDP_TR_DST_PORT, udp_tr_len(4, 0));
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    CHECK(j->tr.hops[4].replied && !j->tr.hops[1].replied, "udp length: TTL taken from the quoted length");
     udp_tr_shutdown(&ctx);
 }
 
@@ -469,6 +620,9 @@ int main(void)
     test_concurrent_jobs_demux();
     test_unreachable_ends_udp_trace();
     test_ipv6_hop_address_udp();
+    test_udp_windowed_retry_late();
+    test_udp_dead_gap();
+    test_udp_length_identifies_probe();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

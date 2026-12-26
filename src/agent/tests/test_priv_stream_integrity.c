@@ -601,6 +601,184 @@ static void test_reader_stall_keeps_stream(void)
     CHECK(ghosts == 0, "%lu frame(s) reported dropped arrived anyway", ghosts);
 }
 
+/* ------------------------------------------------------------------ */
+/* Goal 2 item 4: trace replies (RAW_RESPONSE) must not be lost when    */
+/* the brain is briefly backed up                                       */
+/* ------------------------------------------------------------------ */
+
+static uint8_t g_prio[256 * 1024];
+
+/* Priority frames are queued (bounded) instead of dropped while the brain is
+ * backed up, are delivered ahead of later lossy frames, and keep alignment. */
+static void test_priority_frames_survive_backpressure(void)
+{
+    printf("test: priority (RAW_RESPONSE) frames survive a backed-up brain\n");
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); exit(2); }
+    set_small_buffers(sv[1], sv[0]);
+    set_nonblock(sv[1], 1);
+    struct ps_frame_writer w;
+    ps_frame_writer_init(&w, sv[1], g_tail, sizeof(g_tail));
+    ps_frame_writer_set_priority_buffer(&w, g_prio, sizeof(g_prio));
+
+    /* Fill the socket with lossy packet data until frames start dropping. */
+    static uint8_t frame[sizeof(struct ps_priv_msg) + 2048];
+    uint8_t pkt[1500];
+    memset(pkt, 0x5A, sizeof(pkt));
+    int drops = 0;
+    for (int i = 0; i < 1000 && drops < 5; i++) {
+        size_t n = ps_priv_encode_packet_data(frame, sizeof(frame), 1, (uint64_t)i, pkt, sizeof(pkt));
+        if (ps_frame_writer_send_lossy(&w, frame, n) == PS_FRAME_DROPPED) drops++;
+    }
+    CHECK(drops > 0, "socket never backed up");
+
+    /* 50 replies while the brain is not reading. */
+    int queued = 0;
+    for (uint32_t k = 0; k < 50; k++) {
+        uint8_t reply[64];
+        memset(reply, (int)k, sizeof(reply));
+        size_t n = ps_priv_encode_response(frame, sizeof(frame), PS_OP_RAW_RESPONSE, PS_STATUS_OK,
+                                           (uint16_t)k, reply, sizeof(reply));
+        int r = ps_frame_writer_send_priority(&w, frame, n);
+        if (r == PS_FRAME_QUEUED || r == PS_FRAME_SENT) queued++;
+    }
+    CHECK(queued == 50, "only %d of 50 priority frames were accepted", queued);
+    /* While replies wait, new lossy frames are dropped (replies go first). */
+    size_t n = ps_priv_encode_packet_data(frame, sizeof(frame), 1, 9999, pkt, 64);
+    CHECK(ps_frame_writer_send_lossy(&w, frame, n) == PS_FRAME_DROPPED,
+          "lossy frame jumped ahead of queued priority frames");
+    CHECK(ps_frame_writer_pending(&w), "writer does not report its backlog as pending");
+
+    /* The brain reads again: the worker flushes on POLLOUT. */
+    ps_priv_client_init(&g_pc, sv[0]);
+    int raw_seen = 0, in_order = 1, intact = 1, other = 0;
+    for (int spins = 0; spins < 200000 && raw_seen < 50; spins++) {
+        ps_frame_writer_flush(&w);
+        struct ps_priv_msg hdr;
+        int r = ps_priv_client_recv(&g_pc, &hdr, g_payload, sizeof(g_payload));
+        if (r < 0) { CHECK(0, "reader error"); break; }
+        if (r == 0) continue;
+        if (hdr.opcode == PS_OP_RAW_RESPONSE) {
+            if (hdr.handle_id != raw_seen) in_order = 0;
+            for (uint32_t i = 0; i < hdr.payload_len; i++)
+                if (g_payload[i] != (uint8_t)hdr.handle_id) intact = 0;
+            raw_seen++;
+        } else {
+            other++;
+        }
+    }
+    CHECK(raw_seen == 50, "%d of 50 priority frames arrived", raw_seen);
+    CHECK(in_order, "priority frames arrived out of order");
+    CHECK(intact, "priority frame payload corrupted");
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* A burst of packet data that fills the brain's command-wait queue must not
+ * cost trace replies arriving behind it. */
+struct burst_worker { int fd; int n_pkt; int n_raw; };
+
+static void *burst_worker_main(void *arg)
+{
+    struct burst_worker *bw = arg;
+    struct ps_priv_msg cmd;
+    size_t got = 0;
+    while (got < sizeof(cmd)) {
+        ssize_t r = read(bw->fd, (uint8_t *)&cmd + got, sizeof(cmd) - got);
+        if (r <= 0) return NULL;
+        got += (size_t)r;
+    }
+    static uint8_t buf[256 * 1024];
+    size_t off = 0;
+    uint8_t pkt[200];
+    memset(pkt, 1, sizeof(pkt));
+    for (int i = 0; i < bw->n_pkt; i++)
+        off += ps_priv_encode_packet_data(buf + off, sizeof(buf) - off, 2, (uint64_t)i, pkt, sizeof(pkt));
+    for (int i = 0; i < bw->n_raw; i++)
+        off += ps_priv_encode_response(buf + off, sizeof(buf) - off, PS_OP_RAW_RESPONSE,
+                                       PS_STATUS_OK, (uint16_t)(100 + i), pkt, 56);
+    off += ps_priv_encode_response(buf + off, sizeof(buf) - off, PS_OP_CLOSE_PCAP,
+                                   PS_STATUS_OK, cmd.handle_id, NULL, 0);
+    size_t w = 0;
+    while (w < off) {
+        ssize_t r = write(bw->fd, buf + w, off - w);
+        if (r <= 0) break;
+        w += (size_t)r;
+    }
+    return NULL;
+}
+
+static void test_raw_responses_survive_command_wait(void)
+{
+    printf("test: RAW_RESPONSE frames behind a packet burst survive a command wait\n");
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); exit(2); }
+    struct burst_worker bw = { sv[1], PS_PRIV_CLIENT_ASYNC_QUEUE_SIZE + 40, 20 };
+    pthread_t th;
+    pthread_create(&th, NULL, burst_worker_main, &bw);
+    ps_priv_client_init(&g_pc, sv[0]);
+    int rc = ps_priv_client_close_pcap(&g_pc, 4);
+    CHECK(rc == 0, "command round trip failed (%d)", rc);
+    pthread_join(th, NULL);
+
+    int raw = 0, first_is_raw = -1;
+    for (int i = 0; i < 400; i++) {
+        struct ps_priv_msg hdr;
+        int r = ps_priv_client_recv(&g_pc, &hdr, g_payload, sizeof(g_payload));
+        if (r <= 0) break;
+        if (first_is_raw < 0) first_is_raw = hdr.opcode == PS_OP_RAW_RESPONSE;
+        if (hdr.opcode == PS_OP_RAW_RESPONSE) raw++;
+    }
+    CHECK(raw == 20, "%d of 20 RAW_RESPONSE frames survived the command wait", raw);
+    CHECK(first_is_raw == 1, "queued RAW_RESPONSE frames are not handed out first");
+    close(sv[0]);
+    close(sv[1]);
+}
+
+/* Goal 2 item 7: the SEND_RAW acknowledgement carries the worker's send
+ * time (wall clock, usec) and the client returns it. */
+static void *ack_worker_main(void *arg)
+{
+    int fd = *(int *)arg;
+    struct ps_priv_msg cmd;
+    size_t got = 0;
+    while (got < sizeof(cmd)) {
+        ssize_t r = read(fd, (uint8_t *)&cmd + got, sizeof(cmd) - got);
+        if (r <= 0) return NULL;
+        got += (size_t)r;
+    }
+    static uint8_t drain[PS_MAX_MSG_PAYLOAD];
+    size_t left = cmd.payload_len;
+    while (left > 0) { ssize_t r = read(fd, drain, left); if (r <= 0) return NULL; left -= (size_t)r; }
+    uint64_t tx = 1700000000654321ULL;
+    uint8_t buf[64];
+    size_t n = ps_priv_encode_response(buf, sizeof(buf), PS_OP_SEND_RAW, PS_STATUS_OK,
+                                       cmd.handle_id, (const uint8_t *)&tx, 8);
+    if (write(fd, buf, n) < 0) return NULL;
+    return NULL;
+}
+
+static void test_send_raw_returns_send_time(void)
+{
+    printf("test: SEND_RAW acknowledgement returns the send time\n");
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { perror("socketpair"); exit(2); }
+    pthread_t th;
+    pthread_create(&th, NULL, ack_worker_main, &sv[1]);
+    ps_priv_client_init(&g_pc, sv[0]);
+    struct sockaddr_in d;
+    memset(&d, 0, sizeof(d));
+    d.sin_family = AF_INET;
+    uint8_t pkt[8] = { 8, 0 };
+    uint64_t tx = 0;
+    int rc = ps_priv_client_send_raw_ts(&g_pc, 3, 5, (struct sockaddr *)&d, sizeof(d), pkt, sizeof(pkt), &tx);
+    pthread_join(th, NULL);
+    CHECK(rc == 0, "send_raw_ts failed (%d)", rc);
+    CHECK(tx == 1700000000654321ULL, "send time not returned (%llu)", (unsigned long long)tx);
+    close(sv[0]);
+    close(sv[1]);
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -611,6 +789,9 @@ int main(void)
     test_oversize_async_frame_not_truncated();
     test_broken_stream_refuses_commands();
     test_reader_stall_keeps_stream();
+    test_priority_frames_survive_backpressure();
+    test_raw_responses_survive_command_wait();
+    test_send_raw_returns_send_time();
     if (g_failures) {
         printf("FAILED: %d check(s)\n", g_failures);
         return 1;
