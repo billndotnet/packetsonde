@@ -24,6 +24,11 @@
  *     always retried, so the destination is not reported too far away.
  *   - Hops are published in TTL order, each as soon as every TTL before it
  *     is settled (answered hops are not held back by a later silent one).
+ *     Exception: an intermediate hop (time exceeded) that answers while an
+ *     earlier TTL is still unsettled is published at once ("early"), so a
+ *     consumer can show it live; it is not published again in order.
+ *     Terminal replies and silent hops still wait for TTL order, and the
+ *     trace still ends in TTL order. A consumer places hops by TTL.
  *   - A reply for a TTL that was already published as silent (a late reply)
  *     is published again as a correction, also for PS_TR_LINGER_USEC after
  *     the trace completed. A consumer replaces the hop with the same TTL.
@@ -65,6 +70,7 @@ struct ps_tr_hop {
     uint8_t  replied;
     uint8_t  final;         /* given up as silent: no further attempts */
     uint8_t  published;     /* a traceroute.hop frame has been emitted */
+    uint8_t  early;         /* published ahead of TTL order (answered while an earlier TTL was unsettled) */
     uint8_t  kind;          /* enum ps_tr_kind (when replied) */
     uint8_t  attempt;       /* which attempt the reply answered */
     int16_t  icmp_type;     /* -1 = not an ICMP reply */

@@ -200,7 +200,7 @@ static int publish_ready(struct ps_tr *t, uint64_t now)
         struct ps_tr_hop *h = &t->hops[ttl];
         h->published = 1;
         t->cur_hop++;
-        t->ops->publish_hop(t, ttl, h, 0);
+        if (!h->early) t->ops->publish_hop(t, ttl, h, 0);   /* an early hop went out already */
 
         if (h->replied) {
             t->any_reply_seen   = 1;
@@ -310,6 +310,18 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
         return 1;
     }
     h->final = 0;   /* given up but not published yet: it answered after all */
+
+    /* An intermediate hop answering behind a still-unsettled TTL goes out now
+     * instead of waiting for it (it is not published again in order). */
+    if (kind == PS_TR_KIND_TIME_EXCEEDED && !t->done &&
+        !(t->term_ttl && ttl > t->term_ttl)) {
+        int blocked = 0;
+        for (int k = t->cur_hop; k < ttl && !blocked; k++) blocked = !settled(&t->hops[k]);
+        if (blocked) {
+            h->early = 1;
+            t->ops->publish_hop(t, ttl, h, 0);
+        }
+    }
 
     if (kind == PS_TR_KIND_DEST || kind == PS_TR_KIND_UNREACH) {
         if (!t->term_ttl || ttl < t->term_ttl) t->term_ttl = ttl;

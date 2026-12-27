@@ -597,14 +597,15 @@ static void test_retry_silent_ttls_only(void)
         uint32_t n = make_te_v4(pkt, rt[t], "192.0.2.60", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
         tr_on_response(&ctx, pkt, n, 0, st->sock4);
     }
-    CHECK(count_pub("traceroute.hop", NULL) == 2, "retry: hops before the silent TTL published, hop 4 held (in order)");
+    CHECK(count_pub("traceroute.hop", NULL) == 3 && count_pub("traceroute.hop", "\"hop_number\":3") == 0,
+          "retry: answered hops published at once, hop 4 too (early); silent TTL 3 not yet");
 
     advance(&ctx, 850);
     CHECK(sent_for_ttl(3) == 2, "retry: silent TTL 3 re-sent after the first timeout");
     CHECK(sent_for_ttl(1) == 1 && sent_for_ttl(2) == 1 && sent_for_ttl(4) == 1,
           "retry: answered TTLs are not re-sent");
     CHECK(last_seq_for_ttl(3) == ((1 << 8) | 3), "retry: attempt 1 rides in the sequence high byte");
-    CHECK(count_pub("traceroute.hop", NULL) == 2, "retry: nothing more published while retrying");
+    CHECK(count_pub("traceroute.hop", NULL) == 3, "retry: nothing more published while retrying");
 
     advance(&ctx, 850);
     CHECK(sent_for_ttl(3) == 3, "retry: second retry sent");
@@ -883,9 +884,8 @@ static void test_silent_ttl_does_not_stall(void)
         n = make_te_v4(pkt, "10.0.7.1", "192.0.2.70", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)t);
         tr_on_response(&ctx, pkt, n, 0, st->sock4);
     }
-    CHECK(count_pub("traceroute.hop", NULL) == 2 && count_pub("traceroute.hop", "\"hop_number\":2") == 1,
-          "slide: hops 1-2 published at once, not after TTL 3's retries");
-    CHECK(count_pub("traceroute.hop", "\"hop_number\":4") == 0, "slide: hop 4 waits for TTL 3 (in order)");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":2") == 1, "slide: hops 1-2 published at once, not after TTL 3's retries");
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":4") == 1, "slide: hop 4 published as soon as it answers, ahead of silent TTL 3");
 
     advance(&ctx, 100);
     CHECK(sent_for_ttl(5) == 1 && sent_for_ttl(6) == 1 && sent_for_ttl(7) == 1,
@@ -897,14 +897,15 @@ static void test_silent_ttl_does_not_stall(void)
     }
     advance(&ctx, 100);
     CHECK(sent_for_ttl(8) == 1 && sent_for_ttl(10) == 1, "slide: the window keeps sliding");
-    CHECK(count_pub("traceroute.hop", NULL) == 2, "slide: nothing published past the unsettled TTL 3");
+    CHECK(count_pub("traceroute.hop", NULL) == 6 && count_pub("traceroute.complete", NULL) == 0,
+          "slide: hops 5-7 published early too; the trace does not end past the unsettled TTL 3");
 
     advance(&ctx, 600);
     CHECK(sent_for_ttl(3) >= 2, "slide: TTL 3 retried on its own timeout");
     n = make_te_v4(pkt, "10.0.7.3", "192.0.2.70", ICMP_TYPE_TIME_EXCEEDED, 0, id, (uint16_t)((1 << 8) | 3));
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
-    CHECK(count_pub("traceroute.hop", NULL) == 7 && count_pub("traceroute.hop", "\"hop_number\":7") == 1,
-          "slide: TTL 3 answered: hops 3-7 published in order");
+    CHECK(count_pub("traceroute.hop", NULL) == 7 && count_pub("traceroute.hop", "\"hop_number\":7") == 1 && count_pub("traceroute.hop", "\"hop_number\":4") == 1,
+          "slide: TTL 3 answered: published once; early hops 4-7 are not sent again");
     CHECK(count_pub("traceroute.hop", "\"is_filtered\":true") == 0, "slide: no silent hop");
     tr_shutdown(&ctx);
 }
@@ -926,6 +927,8 @@ static void test_slide_stops_at_destination(void)
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
     n = make_echo_v4(pkt, "192.0.2.71", id, 3);          /* destination at TTL 3; TTL 2 silent */
     tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    CHECK(count_pub("traceroute.hop", "\"hop_number\":3") == 0 && count_pub("traceroute.complete", NULL) == 0,
+          "slide dest: a destination reply behind a silent TTL is not published early");
     advance(&ctx, 3200);                                  /* TTL 2 runs out of retries */
     CHECK(sent_for_ttl(2) == 3, "slide dest: silent TTL 2 before the destination fully retried");
     CHECK(sent_for_ttl(6) == 0 && sent_for_ttl(7) == 0, "slide dest: no new TTLs once the destination answered");

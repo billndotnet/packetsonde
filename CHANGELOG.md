@@ -4,6 +4,9 @@ All notable changes to packetsonde. Format roughly follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Changed — traceroute hops are published as they answer
+- **An intermediate hop no longer waits for a silent TTL in front of it.** A time-exceeded reply that arrives while an earlier TTL is still being retried is published at once instead of after that TTL's retries (up to the whole hop wait, 3.1 s by default and up to 10 s). It is not published again when the trace catches up. Destination and unreachable replies, silent hops and `traceroute.complete` still go out in TTL order, so a trace never reports a hop past its end. `traceroute.hop` frames can therefore arrive out of TTL order; consumers place them by `hop_number` (N3 already does), and `psctl` prints them as they come.
+
 ### Added — per-request hop wait for traceroutes
 - **`hop_wait_ms` on `traceroute.request`** (optional): the total wait for an unanswered TTL across its attempts. The default 0.8 s / 0.8 s / 1.5 s schedule (3.1 s) scales to it, so 1550 gives 0.4 s / 0.4 s / 0.75 s; values clamp to 500-10000 ms, and 0 or absent keeps the default. It applies to ICMP / Paris, UDP and TCP (through the shared engine; the RTT-based waits stay capped by the scaled values) and to Dublin. N3 sends it from its "Unanswered hop wait" setting.
 
