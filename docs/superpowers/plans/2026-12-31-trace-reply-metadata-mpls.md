@@ -21,7 +21,8 @@
 - The engine takes time from the caller only; all engine tests use the synthetic clock (`ps_tr_set_clock`).
 - Linux and macOS both build and pass.
 - Dublin gets per-hop facts only: no pings, no analysis frame.
-- The local tracer (`src/lib/traceroute.c`, `src/cli/probe/traceroute.c`) is not touched.
+- The library tracer (`src/lib/traceroute.c`) is not changed. `packetsonde probe traceroute` gains an agent backend and keeps the library tracer as fallback.
+- `--via` wire protocol does not change.
 - Commit messages carry no Claude/AI attribution trailers.
 - Build: `./build.sh agent` / `./build.sh cli`. Tests: `cd build && ctest -R <name> --output-on-failure`. Sanitizer build: `PS_BUILD_DIR=build-asan CFLAGS="-fsanitize=address,undefined -g -O1" ./build.sh agent`.
 - Tests follow the existing style: `ps_test_assert.h`, a local `CHECK` macro, registered in `src/agent/CMakeLists.txt` like `test_icmp_traceroute`.
@@ -48,6 +49,9 @@
 | `src/agent/src/modules/{icmp,udp,tcp,dublin}_traceroute.c` | Call the parser after matching; send/receive pings; publish analysis. |
 | `src/cli/psctl/psctl_trace_view.h/.c` (new) | TTL-keyed trace model and renderer for `psctl`. Pure. |
 | `src/cli/psctl/psctl_commands.c` | Feed frames to the view; wait for analysis. |
+| `src/cli/probe/agent_trace.h/.c` (new) | Run one trace on the local agent over IPC; collect final hops, complete, analysis. |
+| `src/cli/probe/traceroute.c` | `--engine`, method mapping, findings from agent results. |
+| `src/agent/src/modules/network_listener.c` | Pass the agent socket path to the via subprocess. |
 
 ---
 
@@ -480,7 +484,7 @@ Decisions:
 - Each module calls `ps_trace_ping_on_packet` at the top of its ICMP receive path, before its own parsing, and returns if it yields 1. Several modules may see the same reply; the first wins, the rest return 0 and fall through harmlessly.
 - The ICMP module never allocates `PS_TR_PING_ICMP_ID` as a `paris_id` or `probe_id` (re-draw on collision).
 - `publish_analysis` publishes on channel `traceroute.analysis`.
-- Request field `hop_ping` (JSON bool, default true) → `ps_tr_set_hop_ping`.
+- Request field `hop_ping` (JSON bool, default true) → `ps_tr_set_hop_ping`. `struct ps_job` (`src/agent/include/packetsonde/module_api.h`) has fixed fields, so add `int hop_ping;` (1 default, 0 off) and set it where the request JSON is parsed into `ps_job` (find with `grep -rn hop_wait_ms src/agent/src`), next to `hop_wait_ms`.
 - Building `struct ps_mpls_hop` from a trace: `answered` = replied with time-exceeded; `have_te` from `PS_RM_OUTER`; `have_qttl` from `PS_RM_QUOTE`; labels from `PS_RM_MPLS` (`lse_ttl` = `labels[0].ttl`); echo fields from `ps_tr_hop_ping` when `REPLIED`.
 
 - [ ] **Step 1: Write failing tests.**
@@ -564,13 +568,160 @@ Behaviour:
 
 ---
 
-### Task 10: Documentation and live verification
+### Task 10: CLI agent-trace client
+
+**Files:**
+- Create: `src/cli/probe/agent_trace.h`, `src/cli/probe/agent_trace.c`, `src/cli/tests/test_agent_trace.c`
+- Modify: `src/cli/CMakeLists.txt`
+
+**Interfaces:**
+- Consumes: `ps_ipc_connect/send/recv` (`src/lib/ipc.h`); frames from Tasks 4–8.
+- Produces:
+
+```c
+#define PS_AT_MAX_HOPS        64
+#define PS_AT_MAX_FLOWS       32
+#define PS_AT_ANALYSIS_GRACE_MS 2500
+
+struct ps_at_request {
+    const char *destination;
+    const char *method;        /* icmp | paris | udp | tcp | dublin */
+    int max_hops;              /* 0 = agent default */
+    int tcp_port;              /* 0 = agent default */
+    int hop_wait_ms;           /* 0 = agent default */
+    int hop_ping;              /* 1 default, 0 = send "hop_ping":false */
+    int timeout_ms;            /* overall; 0 = 120000 */
+};
+
+struct ps_at_hop { int ttl; int flow_id; char *json; };   /* json: the final traceroute.hop payload */
+
+struct ps_at_result {
+    struct ps_at_hop *hops; int n_hops;   /* sorted by (flow_id, ttl); one per (flow_id, ttl) */
+    char *complete_json;                  /* NULL if the trace timed out */
+    char *analysis_json;                  /* NULL if none arrived within the grace */
+    char *paths_json;                     /* Dublin path summary frame, if any */
+};
+
+/* 0 = agent reachable at socket_path (connects and disconnects). */
+int  ps_agent_trace_available(const char *socket_path);
+/* Resolve the socket path: explicit, else $PS_AGENT_SOCKET, else psctl's default. */
+const char *ps_agent_trace_socket(const char *explicit_path);
+/* 0 ok; -1 cannot connect; -2 send failed; -3 timed out before traceroute.complete. */
+int  ps_agent_trace_run(const char *socket_path, const struct ps_at_request *req,
+                        struct ps_at_result *out);
+void ps_agent_trace_free(struct ps_at_result *r);
+
+/* Pure frame collector, used by ps_agent_trace_run and tested directly. */
+struct ps_at_collector;
+struct ps_at_collector *ps_at_collector_new(const char *job_id);
+int  ps_at_collector_feed(struct ps_at_collector *c, const char *channel, const char *payload); /* 1 = finished */
+int  ps_at_collector_complete_seen(const struct ps_at_collector *c);
+void ps_at_collector_take(struct ps_at_collector *c, struct ps_at_result *out);   /* also frees c */
+```
+
+Behaviour:
+- Job id: `cli-<pid>-<counter>`. Frames are matched on the exact `"job_id"` value.
+- A later `traceroute.hop` for the same `(flow_id, ttl)` replaces the earlier one (`flow_id` is 0 when the key is absent).
+- Finished = `traceroute.analysis` received, or `traceroute.complete` for a `dublin` job. After `traceroute.complete` without analysis, keep receiving for `PS_AT_ANALYSIS_GRACE_MS`, then return 0 with `analysis_json == NULL`.
+- For the Dublin path summary, use the channel the Dublin module publishes its `paths` frame on (read `dublin_traceroute.c` near line 500).
+- JSON field extraction: use the library's JSON reader if `src/lib` has one; otherwise add a small `ps_at_json_int/str` key scanner in `agent_trace.c` with its own tests (top-level keys only, string-aware).
+
+- [ ] **Step 1: Write failing tests** for the collector:
+
+```c
+/* test_collect_order */     hops for ttl 3,1,2 + complete + analysis → feed returns 1 on analysis;
+                             n_hops==3 sorted 1,2,3; json strings byte-identical to what was fed
+/* test_replace */           ttl 4 silent then ttl 4 with "correction":true → n_hops counts ttl 4 once; json is the second
+/* test_other_job */         frame for job "cli-1-10" while ours is "cli-1-1" → ignored
+/* test_no_analysis */       complete only → feed returns 0; complete_seen==1; take → analysis_json NULL
+/* test_dublin */            method dublin: hops with flow_id 0 and 1 at the same ttl are both kept;
+                             finished on traceroute.complete; paths_json set
+/* test_bad_frames */        payload without hop_number, hop_number 0 / 999, truncated JSON → ignored, no crash
+/* test_request_json */      request built for {dest "192.0.2.1", method "tcp", tcp_port 443, hop_wait_ms 2000,
+                             hop_ping 0} contains "method":"tcp","tcp_port":443,"hop_wait_ms":2000,"hop_ping":false;
+                             defaults omit tcp_port, hop_wait_ms and hop_ping
+```
+
+- [ ] **Step 2: Run, expect failure.**
+- [ ] **Step 3: Implement.** The request field names must match what the agent's request parser reads (same place as Task 8's `hop_ping`).
+- [ ] **Step 4: Run, expect pass.**
+- [ ] **Step 5: Commit** `feat(cli): agent-trace client for the local agent socket`.
+
+---
+
+### Task 11: `probe traceroute` on the agent engine
+
+**Files:**
+- Modify: `src/cli/probe/traceroute.c`
+- Create: `src/cli/tests/fake_trace_agent.c` (test driver, built like `test_network_listener_driver`, no `add_test`), `src/cli/tests/test_probe_traceroute_agent.sh`
+- Create: `src/cli/tests/fixtures/trace_frames_mpls.jsonl`, `trace_frames_dublin.jsonl` (one `{"channel":…,"payload":{…}}` per line, with `JOBID` as a placeholder the driver substitutes)
+- Modify: `src/cli/CMakeLists.txt`
+
+**Interfaces:**
+- Consumes: Task 10's API.
+- Produces: CLI behaviour only.
+
+Decisions:
+- `--engine auto|agent|local` (default `auto`), `--agent-socket PATH`, `--hop-wait MS`, `--no-hop-ping`. `auto`: agent if `ps_agent_trace_available`, else the existing library path, unchanged. `agent` with no agent: exit 1, stderr `probe traceroute: no agent at <path> (--engine agent)`. `--hop-wait` / `--no-hop-ping` with the library engine are ignored.
+- Method mapping: proto icmp + mode classic → `icmp`; icmp + paris → `paris`; udp + classic or paris → `udp`; tcp (any mode but dublin) → `tcp` with `--port`; mode dublin (any proto) → `dublin`.
+- Agent-engine findings, emitted after the trace finishes, in (flow, TTL) order:
+  - `probe.traceroute.hop`: same title format as today (`hop N: host (addr) (X ms)` / `hop N: *`), using the frame's `hostname` for the name. Evidence: `proto`, `mode`, `ttl`, `rtt_us` (first `rtts` value × 1000, 0 when silent), `reached_dst` (true when `reply_kind` is `echo_reply`, or this is the last hop and complete says reached), `ptr`, `traced`, `"engine":"agent"`, then every one of these keys present in the hop frame, copied verbatim: `reply_kind`, `icmp_type`, `icmp_code`, `icmp_code_name`, `reply`, `quote`, `mpls`, `iface`, `ext`, `mtu`, `tcp`, `flow_id`. Title gains ` [MPLS <label>]` when labels are present.
+  - `probe.traceroute.analysis` (only when an analysis frame arrived): severity info; title `MPLS: <n> tunnel segment(s), <m> hidden hop(s)` or `MPLS: no tunnels detected`; target = the traced destination; evidence `{"traced":…,"engine":"agent","pings":[…],"mpls_segments":[…]}` with both arrays copied verbatim.
+  - `probe.traceroute.paths` (Dublin, when the paths frame arrived): evidence is that frame's payload plus `traced`.
+- Library-engine findings add `"engine":"local"` to the evidence and are otherwise unchanged.
+- Trace timed out before `traceroute.complete` (`-3`): emit the hops collected so far, then exit 1 with `probe traceroute: agent trace timed out`.
+- `fake_trace_agent <socket> <fixture>`: listens on the Unix socket with the agent's IPC framing; on `traceroute.request`, reads `job_id`, writes the received request payload to `<socket>.request`, and replays the fixture with the job id substituted.
+
+- [ ] **Step 1: Write the failing test script** (skips with exit 77 if binaries are missing, like the sibling tests):
+  - MPLS fixture, `--jsonl --engine agent --agent-socket $S probe traceroute 192.0.2.50`: output has one `probe.traceroute.hop` per TTL in ascending order; the labelled hop's evidence contains `"mpls":[{"label":24015` and `"engine":"agent"`; a hop that the fixture sends silent and then corrected appears once, answered; exactly one `probe.traceroute.analysis` with `"hidden_hops":4`; exit 0.
+  - Request mapping, asserting on `$S.request`: `--proto tcp --port 443` → `"method":"tcp"` and `"tcp_port":443`; `--proto icmp --mode paris` → `"method":"paris"`; `--mode dublin` → `"method":"dublin"`; `--no-hop-ping` → `"hop_ping":false`; `--hop-wait 2000` → `"hop_wait_ms":2000`.
+  - Dublin fixture: hop findings carry `flow_id`; one `probe.traceroute.paths`; no `probe.traceroute.analysis`.
+  - Fixture without an analysis frame: hops emitted, no analysis finding, exit 0, total run under 6 s.
+  - No agent: `--engine agent --agent-socket /nonexistent` → exit 1, stderr mentions `no agent`; `--engine auto --agent-socket /nonexistent probe traceroute 127.0.0.1` → behaves as before (evidence has `"engine":"local"` if the library tracer can run; otherwise the existing privilege error).
+  - Text output (no `--jsonl`) for the MPLS fixture contains `[MPLS 24015` and `~4 hidden hops (MPLS tunnel, invisible, medium confidence)`.
+- [ ] **Step 2: Run, expect failure.**
+- [ ] **Step 3: Implement.** Keep the library path's code as is, behind the engine switch. If the text emitter cannot place the hidden-hop line between hop findings, print it as the analysis finding's text rendering directly after the last hop, listing each segment with its `from_ttl`–`to_ttl`.
+- [ ] **Step 4: Run** the new script plus `ctest -R "traceroute|probe"`; expect pass.
+- [ ] **Step 5: Commit** `feat(cli): probe traceroute runs on the agent engine when an agent is available`.
+
+---
+
+### Task 12: Full suite through `--via`
+
+**Files:**
+- Modify: `src/agent/src/modules/network_listener.c` (`run_subprocess`, near line 289; `struct nl_state`, near line 79; init near line 841)
+- Create: `src/cli/tests/test_via_traceroute_agent.sh`
+- Modify: `src/cli/CMakeLists.txt`; `src/agent/tests/test_network_listener_driver.c` only if it needs a way to set the socket path
+
+**Interfaces:**
+- Consumes: Task 11's CLI behaviour and `fake_trace_agent`.
+- Produces: the listener exports `PS_AGENT_SOCKET=<the agent's Unix socket path>` into the subprocess environment.
+
+Decisions:
+- The listener learns the socket path the same way `main.c` resolves it (config value, else `PS_AGENT_SOCKET`, see `main.c` near line 1125); store it in `nl_state` at init. In the child, `setenv("PS_AGENT_SOCKET", path, 1)` before `execvp` when the path is non-empty and not `none`/`-`; otherwise `unsetenv` it so the subprocess falls back to the library tracer instead of reaching some other agent.
+- The subprocess runs as the agent's own user. If the agent restricts its socket (`PS_AGENT_SOCKET_ACCESS` / `PS_AGENT_SOCKET_USER`), confirm during implementation that the agent's own user can connect; if it cannot, stop and report rather than loosening permissions.
+- The new flags pass the listener's `arg_is_safe` check as they are (letters, digits, `-`, `=`, `/`, `.`, `_`). Verify `--agent-socket` cannot be supplied by a via client to redirect the subprocess: the listener must drop any `--agent-socket` argument from a via request.
+- No change to the via wire protocol or to `remote_session.c`.
+
+- [ ] **Step 1: Write the failing test script**, modelled on `test_via_traceroute.sh` (same key setup and listener driver), with `fake_trace_agent` on a temp socket and the driver started with `PS_AGENT_SOCKET` pointing at it:
+  - `--jsonl --via testagent probe traceroute --proto tcp --port 443 192.0.2.50`: hop findings contain `"via_agent":"testagent"`, `"engine":"agent"` and `"mpls":[`; one `probe.traceroute.analysis` with `"via_agent":"testagent"`; the fake agent's recorded request has `"method":"tcp"`.
+  - `--via testagent probe traceroute --mode dublin 192.0.2.50` against the Dublin fixture: findings carry `flow_id` and `via_agent`.
+  - A via request that includes `--agent-socket /tmp/elsewhere`: the recorded request still arrives at the listener's own fake agent (the argument was dropped).
+  - Driver started with `PS_AGENT_SOCKET=none`: the via trace still returns (library fallback) with `"engine":"local"`, or skips (77) where the library tracer lacks privilege, exactly as `test_via_traceroute.sh` gates today.
+- [ ] **Step 2: Run, expect failure.**
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `ctest -R "via"`; expect pass (existing via tests included).
+- [ ] **Step 5: Commit** `feat(agent): via traceroute uses the remote agent's trace engine`.
+
+---
+
+### Task 13: Documentation and live verification
 
 **Files:**
 - Modify: `CHANGELOG.md`; the frame documentation wherever `traceroute.hop` is described (`grep -rn "traceroute.hop" docs README.md clients`); root `CMakeLists.txt` (`PS_VERSION_STR` patch bump, per `docs/build.md`)
 
-- [ ] **Step 1: Document.** CHANGELOG entry and frame docs: the new optional hop keys, the `traceroute.analysis` frame, the `hop_ping` request field, and that consumers must key hops by `hop_number` and replace on `correction`. Copy the JSON examples from the spec's section 5.
+- [ ] **Step 1: Document.** CHANGELOG entry and frame docs: the new optional hop keys, the `traceroute.analysis` frame, the `hop_ping` request field, the `probe traceroute` flags (`--engine`, `--agent-socket`, `--hop-wait`, `--no-hop-ping`), the `probe.traceroute.analysis` finding, and that consumers must key hops by `hop_number` and replace on `correction`. Copy the JSON examples from the spec's section 5.
 - [ ] **Step 2: Full test run.** `./build.sh && cd build && ctest --output-on-failure`, then the sanitizer build's `ctest -R "trace|reply_meta|mpls|priv_protocol"`. Expected: all pass, no sanitizer reports.
-- [ ] **Step 3: Live check (needs Bill: the agent restart is sudo).** After Bill restarts the agent on the new binary, through the user-owned agent socket run ICMP, UDP and TCP traces to three or more destinations on different carriers, with `psctl --json trace <dest>`. Record for each: whether `reply`/`quote` keys appear on every answered hop, whether any `mpls` labels appear and match `traceroute -e <dest>` / `mtr -e` from the same host, the `pings` reply rate, and any `mpls_segments`. Also run 20 concurrent traces and compare the count of silent hops with `hop_ping` on and off; the counts must not differ by more than run-to-run noise (anti-goal: pings must not cause new silent hops).
+- [ ] **Step 3: Live check (needs Bill: the agent restart is sudo).** After Bill restarts the agent on the new binary, through the user-owned agent socket run ICMP, UDP and TCP traces to three or more destinations on different carriers, with `psctl --json trace <dest>`. Record for each: whether `reply`/`quote` keys appear on every answered hop, whether any `mpls` labels appear and match `traceroute -e <dest>` / `mtr -e` from the same host, the `pings` reply rate, and any `mpls_segments`. Then repeat one trace per method (icmp, paris, udp, tcp, dublin) with `packetsonde --jsonl --via <agent> probe traceroute …` against one of Bill's remote agents and confirm the findings carry `"engine":"agent"`, the metadata keys, `via_agent`, and a `probe.traceroute.analysis` finding. Also run 20 concurrent traces and compare the count of silent hops with `hop_ping` on and off; the counts must not differ by more than run-to-run noise (anti-goal: pings must not cause new silent hops).
 - [ ] **Step 4: Report** the live results to Bill verbatim, including anything that did not match. Do not tune thresholds silently; propose changes.
 - [ ] **Step 5: Commit** `docs: traceroute reply metadata, traceroute.analysis frame, hop_ping`.

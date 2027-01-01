@@ -2,7 +2,7 @@
 
 Date: 2026-12-31
 Status: approved by Bill 2026-12-31
-Scope: agent traceroute modules (ICMP/Paris, UDP, TCP, Dublin), priv worker, CLI output
+Scope: agent traceroute modules (ICMP/Paris, UDP, TCP, Dublin), priv worker, `psctl`, `packetsonde probe traceroute` (local and `--via`)
 
 ## Intent
 
@@ -35,6 +35,8 @@ metadata this project produces (reply TTL gives the destination's distance).
 - A trace reports MPLS tunnels as segments: where, what kind, how many hidden
   routers, how sure.
 - All new output is additive. Existing consumers keep working unchanged.
+- The full suite (every method, reply metadata, pings, MPLS segments) is
+  available through `--via`, including multi-hop via chains.
 - The CLI shows labels per hop and a hidden-hop line between hops.
 
 ## Non-goals
@@ -318,10 +320,52 @@ NAT or rewrite evidence prints as a short tag at the hop where it first
 appears (`[NAT]`, `[TOS rewritten]`), not on every hop behind it.
 `psctl --json` passes frames through, including the new one.
 
-`packetsonde probe traceroute` without `--via` does not use the agent: it
-runs the library's own unprivileged IPv4 tracer (`src/lib/traceroute.c`),
-which sees far less of each reply. It is out of scope here; Bill wants it
-updated in a follow-up after this lands.
+### 8. `packetsonde probe traceroute` as an agent client (local and `--via`)
+
+Today `packetsonde probe traceroute` runs the library's own unprivileged IPv4
+tracer (`src/lib/traceroute.c`). `--via` does not change that: the remote
+agent's listener forks the same command on the remote host, so a via trace
+also uses the library tracer and never reaches the agent's trace modules.
+
+Change: the command becomes a client of the agent on the host where it runs.
+
+- `--engine auto|agent|local`, default `auto`. `auto` uses the agent when its
+  socket is reachable and falls back to the library tracer otherwise. `agent`
+  fails with a clear error when there is no agent. `local` is today's
+  behaviour.
+- Socket: `--agent-socket PATH`, else `PS_AGENT_SOCKET`, else the default
+  `psctl` uses.
+- Method mapping: `--proto icmp` → `icmp`; `--proto icmp --mode paris` →
+  `paris`; `--proto udp` (classic or paris) → `udp`; `--proto tcp` → `tcp`
+  with `--port`; `--mode dublin` → `dublin`.
+- New flags, passed through to the request: `--hop-wait MS`, `--no-hop-ping`.
+- Findings are emitted once the trace has finished (analysis received, or
+  2.5 s after `traceroute.complete`), in TTL order, one per TTL, final state
+  only. Findings are an append-only stream, so corrections are folded in
+  before emitting rather than emitted as duplicates.
+- `probe.traceroute.hop` keeps its evidence keys (`proto`, `mode`, `ttl`,
+  `rtt_us`, `reached_dst`, `ptr`, `traced`) and gains `"engine":"agent"` plus
+  the hop frame's metadata keys verbatim (`reply_kind`, `icmp_type`,
+  `icmp_code`, `icmp_code_name`, `reply`, `quote`, `mpls`, `iface`, `ext`,
+  `mtu`, `tcp`; Dublin adds `flow_id`). Library-tracer findings gain only
+  `"engine":"local"`.
+- New finding `probe.traceroute.analysis`, one per trace: evidence carries
+  `traced`, `pings` and `mpls_segments` from the analysis frame. Text output
+  shows labels on hops and the hidden-hop line, as `psctl` does.
+- `--via`: no protocol change. The remote subprocess is the same command and
+  talks to the remote agent. The listener passes its agent's socket path to
+  the subprocess in `PS_AGENT_SOCKET`; if the agent has no Unix socket, the
+  subprocess falls back to the library tracer. Findings come back through
+  the existing passthrough with `via_agent` added. Multi-hop chains work
+  unchanged.
+
+Consequence to be aware of: an authorized via client can now start traces on
+the remote agent's privileged engine, where before it got the unprivileged
+library tracer. `traceroute` is already on the listener's probe allow-list and
+arguments are already validated; nothing new is opened, but the probes are
+more capable.
+
+The library tracer itself is not improved here.
 
 ## Testing
 
@@ -338,6 +382,9 @@ updated in a follow-up after this lands.
   the bounded wait before the analysis frame, `hop_ping: false`, all on the
   synthetic clock.
 - `psctl`: hop replacement on correction, TTL-ordered output, the new lines.
+- `probe traceroute`: against a fake agent socket replaying recorded frames:
+  method mapping, findings content, fallback when no agent, and the same
+  through the via listener.
 - Modules: existing tests extended to assert the new keys and that old keys
   are byte-for-byte unchanged when no metadata is present.
 - Live: traces through the user-owned agent socket to targets behind known
@@ -360,13 +407,12 @@ updated in a follow-up after this lands.
 1. Ping results and MPLS segments go in the new `traceroute.analysis` frame
    after `traceroute.complete`. Hops are not republished and `complete` is
    not held back.
-2. The local tracer behind `packetsonde probe traceroute` (no `--via`) is
-   not touched in this project.
+2. The full suite must work through `--via`. `packetsonde probe traceroute`
+   becomes a client of the local agent, with the library tracer as fallback;
+   this is part of this project.
 
 ## Follow-ups, in order
 
 1. Rescue pass for stars and dark tails (agent-side; reports through
    `traceroute.analysis`).
-2. Bring the local tracer (`src/lib/traceroute.c`) up to date with the shared
-   reply parser and MPLS inference.
-3. Revelation traces that name the routers hidden in a detected tunnel.
+2. Revelation traces that name the routers hidden in a detected tunnel.
