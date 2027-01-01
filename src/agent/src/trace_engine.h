@@ -39,6 +39,8 @@
 
 #include <stdint.h>
 
+#include "reply_meta.h"
+
 #define PS_TR_WINDOW            4      /* TTLs in flight at a time */
 #define PS_TR_MAX_ATTEMPTS      3      /* first probe + 2 retries */
 #define PS_TR_MAX_TTL           64     /* per-TTL history depth; max_hops is clamped to this */
@@ -53,6 +55,7 @@
 /* First probes of successive TTLs go out at least this far apart. */
 #define PS_TR_STAGGER_USEC      (25 * 1000ULL)
 #define PS_TR_LINGER_USEC       (3 * 1000000ULL) /* accept late replies this long after completion */
+#define PS_TR_HOP_JSON_MAX      4096   /* a traceroute.hop frame with the largest reply metadata */
 
 enum ps_tr_kind {
     PS_TR_KIND_NONE = 0,
@@ -77,6 +80,7 @@ struct ps_tr_hop {
     int16_t  icmp_code;
     double   rtt_ms;
     char     addr[64];      /* responder ("" = silent) */
+    struct ps_reply_meta meta;  /* what else the reply said (meta.have == 0: nothing) */
 };
 
 struct ps_tr;
@@ -153,6 +157,13 @@ void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
 int  ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
                     const char *addr, int icmp_type, int icmp_code,
                     uint64_t rx_usec, uint64_t now);
+
+/* As ps_tr_on_reply, and keeps what else the reply said (`meta`, may be
+ * NULL) on the hop for the module to publish. */
+int  ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
+                         const char *addr, int icmp_type, int icmp_code,
+                         const struct ps_reply_meta *meta,
+                         uint64_t rx_usec, uint64_t now);
 
 /* Drive timeouts and scheduled sends. */
 void ps_tr_tick(struct ps_tr *t, uint64_t now);

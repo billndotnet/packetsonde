@@ -6,7 +6,9 @@
  */
 
 #include "reply_meta.h"
+#include "json.h"
 
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -297,4 +299,118 @@ int ps_reply_meta_parse(int af, const uint8_t *pkt, uint32_t len,
     }
 
     return 0;
+}
+
+/* ---- names and JSON --------------------------------------------------- */
+
+const char *ps_rm_icmp_code_name(int af, int icmp_type, int icmp_code)
+{
+    if (af == AF_INET && icmp_type == ICMP4_UNREACH) {
+        switch (icmp_code) {
+        case 0:  return "net_unreachable";
+        case 1:  return "host_unreachable";
+        case 2:  return "protocol_unreachable";
+        case 3:  return "port_unreachable";
+        case 4:  return "frag_needed";
+        case 9:  return "net_prohibited";
+        case 10: return "host_prohibited";
+        case 13: return "admin_prohibited";
+        default: return NULL;
+        }
+    }
+    if (af == AF_INET6 && icmp_type == ICMP6_UNREACH) {
+        switch (icmp_code) {
+        case 0:  return "no_route";
+        case 1:  return "admin_prohibited";
+        case 3:  return "addr_unreachable";
+        case 4:  return "port_unreachable";
+        case 5:  return "policy_failed";
+        case 6:  return "reject_route";
+        default: return NULL;
+        }
+    }
+    return NULL;
+}
+
+void ps_reply_meta_json(struct ps_json *j, const struct ps_reply_meta *m)
+{
+    if (!m || m->have == 0) return;
+
+    if (m->have & PS_RM_OUTER) {
+        ps_json_key_object_begin(j, "reply");
+        ps_json_key_int(j, "ttl",         m->reply_ttl);
+        ps_json_key_int(j, "init_ttl",    m->init_ttl);
+        ps_json_key_int(j, "return_hops", m->return_hops);
+        ps_json_key_int(j, "size",        m->size);
+        if (m->have & PS_RM_TOS) {
+            ps_json_key_int (j, "tos",   m->tos);
+            ps_json_key_int (j, "ip_id", m->ip_id);
+            ps_json_key_bool(j, "df",    m->df);
+        }
+        ps_json_object_end(j);
+    }
+    if (m->have & PS_RM_QUOTE) {
+        ps_json_key_object_begin(j, "quote");
+        ps_json_key_int (j, "ttl",         m->q_ttl);
+        ps_json_key_int (j, "bytes",       m->q_bytes);
+        ps_json_key_bool(j, "tos_changed", m->tos_changed);
+        ps_json_key_bool(j, "dst_changed", m->dst_changed);
+        ps_json_key_bool(j, "src_changed", m->src_changed);
+        ps_json_key_bool(j, "len_changed", m->len_changed);
+        ps_json_object_end(j);
+    }
+    if (m->have & PS_RM_MPLS) {
+        ps_json_array_begin(j, "mpls");
+        for (int i = 0; i < m->n_labels && i < PS_RM_MAX_LABELS; i++) {
+            ps_json_object_begin(j);
+            ps_json_key_int (j, "label", m->labels[i].label);
+            ps_json_key_int (j, "tc",    m->labels[i].tc);
+            ps_json_key_bool(j, "s",     m->labels[i].s);
+            ps_json_key_int (j, "ttl",   m->labels[i].ttl);
+            ps_json_object_end(j);
+        }
+        ps_json_array_end(j);
+    }
+    if (m->have & PS_RM_IFACE) {
+        static const char *const roles[4] = { "incoming", "sub_ip", "outgoing", "next_hop" };
+        ps_json_key_object_begin(j, "iface");
+        ps_json_key_string(j, "role", roles[m->if_role & 3]);
+        if (m->if_has_index) ps_json_key_int(j, "ifindex", m->if_index);
+        if (m->if_name[0])   ps_json_key_string(j, "name", m->if_name);
+        if (m->if_addr[0])   ps_json_key_string(j, "addr", m->if_addr);
+        if (m->if_has_mtu)   ps_json_key_int(j, "mtu", m->if_mtu);
+        ps_json_object_end(j);
+    }
+    if (m->have & PS_RM_EXT) {
+        ps_json_array_begin(j, "ext");
+        for (int i = 0; i < m->n_ext && i < PS_RM_MAX_EXT; i++) {
+            char hex[PS_RM_EXT_BYTES * 2 + 1];
+            int n = m->ext[i].data_len > PS_RM_EXT_BYTES ? PS_RM_EXT_BYTES : m->ext[i].data_len;
+            for (int k = 0; k < n; k++) snprintf(hex + 2 * k, 3, "%02x", m->ext[i].data[k]);
+            hex[2 * n] = '\0';
+            ps_json_object_begin(j);
+            ps_json_key_int   (j, "class", m->ext[i].cls);
+            ps_json_key_int   (j, "ctype", m->ext[i].ctype);
+            ps_json_key_string(j, "hex",   hex);
+            ps_json_object_end(j);
+        }
+        ps_json_array_end(j);
+    }
+    if (m->have & PS_RM_MTU) ps_json_key_int(j, "mtu", m->mtu);
+    if (m->have & PS_RM_TCP) {
+        char flags[8]; int k = 0;
+        if (m->tcp_flags & 0x02) flags[k++] = 'S';
+        if (m->tcp_flags & 0x04) flags[k++] = 'R';
+        if (m->tcp_flags & 0x01) flags[k++] = 'F';
+        if (m->tcp_flags & 0x10) flags[k++] = 'A';
+        flags[k] = '\0';
+        ps_json_key_object_begin(j, "tcp");
+        ps_json_key_string(j, "flags",  flags);
+        ps_json_key_int   (j, "window", m->tcp_window);
+        if (m->tcp_mss)         ps_json_key_int(j, "mss",    m->tcp_mss);
+        if (m->tcp_wscale >= 0) ps_json_key_int(j, "wscale", m->tcp_wscale);
+        ps_json_key_bool  (j, "sack",   m->tcp_sack);
+        ps_json_key_bool  (j, "ts",     m->tcp_ts);
+        ps_json_object_end(j);
+    }
 }

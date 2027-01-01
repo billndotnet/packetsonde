@@ -278,6 +278,14 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
                    const char *addr, int icmp_type, int icmp_code,
                    uint64_t rx_usec, uint64_t now)
 {
+    return ps_tr_on_reply_meta(t, ttl, attempt, kind, addr, icmp_type, icmp_code, NULL, rx_usec, now);
+}
+
+int ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
+                        const char *addr, int icmp_type, int icmp_code,
+                        const struct ps_reply_meta *meta,
+                        uint64_t rx_usec, uint64_t now)
+{
     if (ttl < 1 || ttl > t->max_hops) return 0;
     if (!ps_tr_alive(t, now)) return 0;
     struct ps_tr_hop *h = &t->hops[ttl];
@@ -303,6 +311,8 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
         strncpy(h->addr, addr, sizeof(h->addr) - 1);
         h->addr[sizeof(h->addr) - 1] = '\0';
     }
+    if (meta) h->meta = *meta;
+    else      memset(&h->meta, 0, sizeof(h->meta));
 
     if (late) {
         t->ops->publish_hop(t, ttl, h, 1);

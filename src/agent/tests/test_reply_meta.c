@@ -13,6 +13,8 @@
 #include <arpa/inet.h>
 
 #include "reply_meta.h"
+#include "trace_engine.h"   /* PS_TR_HOP_JSON_MAX */
+#include "json.h"
 
 static int tests_run    = 0;
 static int tests_passed = 0;
@@ -475,6 +477,99 @@ static void test_iface_and_others(void)
     CHECK(m.n_ext == PS_RM_MAX_EXT && m.ext[3].cls == 23, "unknown objects capped at 4");
 }
 
+/* ---- hop JSON --------------------------------------------------------- */
+
+static int meta_json(const struct ps_reply_meta *m, char *buf, size_t cap)
+{
+    struct ps_json j;
+    ps_json_init(&j, buf, cap);
+    ps_json_object_begin(&j);
+    ps_json_key_int(&j, "hop_number", 3);
+    ps_reply_meta_json(&j, m);
+    ps_json_object_end(&j);
+    return ps_json_finish(&j);
+}
+
+static void test_json(void)
+{
+    printf("test_json\n");
+    char buf[PS_TR_HOP_JSON_MAX];
+    struct ps_reply_meta m;
+
+    memset(&m, 0, sizeof(m));
+    CHECK(meta_json(&m, buf, sizeof(buf)) > 0 && strcmp(buf, "{\"hop_number\":3}") == 0,
+          "no metadata: nothing appended");
+
+    uint8_t p[512], o[128], e[160];
+    const uint32_t one[1][4] = { { 24015, 0, 1, 1 } };
+    uint32_t en = mk_ext(e, o, obj_mpls(o, one, 1), CK_VALID);
+    uint32_t n = mk_v4_te_ext(p, 128, 32, e, en);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(meta_json(&m, buf, sizeof(buf)) > 0, "mpls hop serialises");
+    CHECK(strstr(buf, "\"reply\":{\"ttl\":247,\"init_ttl\":255,\"return_hops\":8,\"size\":168,\"tos\":0,\"ip_id\":4411,\"df\":false}") != NULL,
+          "reply object");
+    CHECK(strstr(buf, "\"quote\":{\"ttl\":1,\"bytes\":128,\"tos_changed\":false,\"dst_changed\":false,\"src_changed\":false,\"len_changed\":false}") != NULL,
+          "quote object");
+    CHECK(strstr(buf, "\"mpls\":[{\"label\":24015,\"tc\":0,\"s\":true,\"ttl\":1}]") != NULL, "mpls array");
+    CHECK(strstr(buf, "\"iface\"") == NULL && strstr(buf, "\"ext\"") == NULL &&
+          strstr(buf, "\"tcp\"") == NULL && strstr(buf, "\"mtu\"") == NULL, "absent sections are not emitted");
+
+    const uint8_t opts[] = { 2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 1, 1 };   /* padded to 12 bytes */
+    n = mk_v4_tcp(p, 0x12, 65535, opts, sizeof(opts));
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    meta_json(&m, buf, sizeof(buf));
+    CHECK(strstr(buf, "\"tcp\":{\"flags\":\"SA\",\"window\":65535,\"mss\":1460,\"wscale\":7,\"sack\":true,\"ts\":false}") != NULL,
+          "tcp object");
+    n = mk_v4_tcp(p, 0x14, 0, NULL, 0);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    meta_json(&m, buf, sizeof(buf));
+    CHECK(strstr(buf, "\"tcp\":{\"flags\":\"RA\",\"window\":0,\"sack\":false,\"ts\":false}") != NULL,
+          "tcp RST: no mss / wscale keys");
+
+    /* Everything at once, at its largest, behind a 600-byte prefix. */
+    memset(&m, 0, sizeof(m));
+    m.have = PS_RM_OUTER | PS_RM_TOS | PS_RM_QUOTE | PS_RM_MPLS | PS_RM_IFACE | PS_RM_EXT | PS_RM_MTU | PS_RM_TCP;
+    m.reply_ttl = 255; m.init_ttl = 255; m.return_hops = 255; m.size = 65535; m.tos = 255; m.ip_id = 65535; m.df = 1;
+    m.q_ttl = 255; m.q_bytes = 65535; m.tos_changed = m.dst_changed = m.src_changed = m.len_changed = 1;
+    m.n_labels = PS_RM_MAX_LABELS;
+    for (int i = 0; i < PS_RM_MAX_LABELS; i++) { m.labels[i].label = 1048575; m.labels[i].tc = 7; m.labels[i].s = 1; m.labels[i].ttl = 255; }
+    m.if_role = 3; m.if_has_index = 1; m.if_index = 4294967295u; m.if_has_mtu = 1; m.if_mtu = 4294967295u;
+    snprintf(m.if_addr, sizeof(m.if_addr), "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+    memset(m.if_name, 'n', 63); m.if_name[63] = '\0';
+    m.n_ext = PS_RM_MAX_EXT;
+    for (int i = 0; i < PS_RM_MAX_EXT; i++) { m.ext[i].cls = 255; m.ext[i].ctype = 255; m.ext[i].len = 65535;
+                                               m.ext[i].data_len = PS_RM_EXT_BYTES; memset(m.ext[i].data, 0xff, PS_RM_EXT_BYTES); }
+    m.mtu = 65535; m.tcp_flags = 0xff; m.tcp_window = 65535; m.tcp_mss = 65535; m.tcp_wscale = 14; m.tcp_sack = m.tcp_ts = 1;
+    struct ps_json j;
+    char prefix[601]; memset(prefix, 'x', 600); prefix[600] = '\0';
+    ps_json_init(&j, buf, sizeof(buf));
+    ps_json_object_begin(&j);
+    ps_json_key_string(&j, "prefix", prefix);
+    ps_reply_meta_json(&j, &m);
+    ps_json_object_end(&j);
+    int len = ps_json_finish(&j);
+    CHECK(len > 0 && len < PS_TR_HOP_JSON_MAX, "largest metadata fits the hop buffer");
+    CHECK(strstr(buf, "\"iface\":{\"role\":\"next_hop\",\"ifindex\":4294967295,") != NULL, "iface object");
+    CHECK(strstr(buf, "\"ext\":[{\"class\":255,\"ctype\":255,\"hex\":\"ffffffff") != NULL, "ext array with hex payload");
+    CHECK(strstr(buf, "\"mtu\":65535") != NULL, "mtu key");
+}
+
+static void test_code_names(void)
+{
+    printf("test_code_names\n");
+    const char *n = ps_rm_icmp_code_name(AF_INET, 3, 13);
+    CHECK(n && strcmp(n, "admin_prohibited") == 0, "v4 3/13 admin_prohibited");
+    n = ps_rm_icmp_code_name(AF_INET, 3, 3);
+    CHECK(n && strcmp(n, "port_unreachable") == 0, "v4 3/3 port_unreachable");
+    n = ps_rm_icmp_code_name(AF_INET6, 1, 4);
+    CHECK(n && strcmp(n, "port_unreachable") == 0, "v6 1/4 port_unreachable");
+    n = ps_rm_icmp_code_name(AF_INET6, 1, 1);
+    CHECK(n && strcmp(n, "admin_prohibited") == 0, "v6 1/1 admin_prohibited");
+    CHECK(ps_rm_icmp_code_name(AF_INET, 11, 0) == NULL, "time exceeded has no code name");
+    CHECK(ps_rm_icmp_code_name(AF_INET, 3, 99) == NULL, "unknown code has no name");
+    CHECK(ps_rm_icmp_code_name(AF_INET, -1, -1) == NULL, "non-ICMP reply has no name");
+}
+
 static void test_garbage(void)
 {
     printf("test_garbage\n");
@@ -497,6 +592,8 @@ int main(void)
     test_tcp();
     test_mpls();
     test_iface_and_others();
+    test_json();
+    test_code_names();
     test_garbage();
     test_truncation();
 

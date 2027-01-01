@@ -65,4 +65,14 @@ int ps_reply_meta_parse(int af, const uint8_t *pkt, uint32_t len,
 /* Smallest of 32, 64, 128, 255 that is >= ttl. */
 uint8_t ps_rm_init_ttl(uint8_t ttl);
 
+/* Name of an ICMP destination-unreachable code ("admin_prohibited", ...),
+ * or NULL when there is none (other types, unknown codes, non-ICMP). */
+const char *ps_rm_icmp_code_name(int af, int icmp_type, int icmp_code);
+
+/* Append the optional traceroute.hop keys ("reply", "quote", "mpls",
+ * "iface", "ext", "mtu", "tcp") for whatever m->have says is present, into
+ * an open JSON object. Writes nothing when m->have == 0. */
+struct ps_json;
+void ps_reply_meta_json(struct ps_json *j, const struct ps_reply_meta *m);
+
 #endif /* PS_REPLY_META_H */

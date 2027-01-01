@@ -45,7 +45,7 @@ static int tests_passed = 0;
 /* ------------------------------------------------------------------ */
 
 #define FAKE_MAX_PUB 256
-static struct { char channel[64]; char json[1024]; } g_pub[FAKE_MAX_PUB];
+static struct { char channel[64]; char json[PS_TR_HOP_JSON_MAX]; } g_pub[FAKE_MAX_PUB];
 static int g_pub_n;
 static int g_next_handle;
 
@@ -1000,6 +1000,119 @@ static void test_timeout_follows_path_rtt(void)
     tr_shutdown(&ctx);
 }
 
+/* ---- reply metadata on hop frames ------------------------------------ */
+
+static const char *pub_find(const char *channel, const char *needle)
+{
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].channel, channel) == 0 && strstr(g_pub[i].json, needle)) return g_pub[i].json;
+    return NULL;
+}
+
+/* A time-exceeded with the quote padded to 128 bytes and an RFC 4950 label
+ * stack (one entry: label 24015, bottom of stack, TTL 1). 168 bytes. */
+static uint32_t make_te_v4_mpls(uint8_t *pkt, const char *router, const char *target,
+                                uint16_t id, uint16_t seq, uint8_t reply_ttl)
+{
+    memset(pkt, 0, 168);
+    make_te_v4(pkt, router, target, ICMP_TYPE_TIME_EXCEEDED, 0, id, seq);
+    pkt[8]  = reply_ttl;
+    pkt[36] = 1;                                   /* quoted TTL */
+    pkt[25] = 32;                                  /* RFC 4884 length: 32 words */
+    uint8_t *e = pkt + 20 + 8 + 128;
+    e[0] = 0x20;
+    e[4] = 0; e[5] = 8; e[6] = 1; e[7] = 1;        /* object: 8 bytes, class 1, c-type 1 */
+    const uint32_t lse = (24015u << 12) | (1u << 8) | 1u;
+    e[8] = (uint8_t)(lse >> 24); e[9] = (uint8_t)(lse >> 16); e[10] = (uint8_t)(lse >> 8); e[11] = (uint8_t)lse;
+    uint32_t sum = 0;
+    for (int i = 0; i < 12; i += 2) sum += (uint32_t)((e[i] << 8) | e[i + 1]);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    const uint16_t ck = (uint16_t)~sum;
+    e[2] = (uint8_t)(ck >> 8); e[3] = (uint8_t)ck;
+    return 168;
+}
+
+static void test_hop_frame_metadata(void)
+{
+    printf("test_hop_frame_metadata:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("M", "192.0.2.70", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    struct trace_job *j = job_by_id(st, "M");
+    uint8_t pkt[256];
+
+    /* TTL 1: a minimal reply. The existing keys keep their order; new keys follow. */
+    uint32_t n = make_te_v4(pkt, "10.0.3.1", "192.0.2.70", ICMP_TYPE_TIME_EXCEEDED, 0, j->probe_id, 1);
+    tr_on_response(&ctx, pkt, n, j->tr.hops[1].sent_usec[0] + 5000, st->sock4);
+    const char *f = pub_find("traceroute.hop", "\"hop_number\":1");
+    CHECK(f != NULL, "meta: hop 1 published");
+    CHECK(f && strstr(f, "{\"job_id\":\"M\",\"destination\":\"192.0.2.70\",\"dest_ip\":\"192.0.2.70\",\"hop_number\":1,"
+                         "\"address\":\"10.0.3.1\",\"hostname\":\"10.0.3.1\",\"rtts\":[5.000],\"is_filtered\":false,"
+                         "\"reply_kind\":\"time_exceeded\",\"icmp_type\":11,\"icmp_code\":0,\"reply\":{\"ttl\":64,") == f,
+          "meta: existing keys unchanged and first, reply object follows");
+    CHECK(f && strstr(f, "\"quote\":{\"ttl\":0,\"bytes\":28,") != NULL, "meta: quote object");
+    CHECK(f && strstr(f, "\"mpls\"") == NULL, "meta: no mpls key without labels");
+
+    /* TTL 2: a labelled hop. */
+    n = make_te_v4_mpls(pkt, "10.0.3.2", "192.0.2.70", j->probe_id, 2, 247);
+    tr_on_response(&ctx, pkt, n, j->tr.hops[2].sent_usec[0] + 9000, st->sock4);
+    f = pub_find("traceroute.hop", "\"hop_number\":2");
+    CHECK(f && strstr(f, "\"mpls\":[{\"label\":24015,\"tc\":0,\"s\":true,\"ttl\":1}]") != NULL, "meta: mpls label on hop 2");
+    CHECK(f && strstr(f, "\"reply\":{\"ttl\":247,\"init_ttl\":255,\"return_hops\":8,") != NULL, "meta: reply ttl on hop 2");
+    CHECK(f && strstr(f, "\"quote\":{\"ttl\":1,\"bytes\":128,") != NULL, "meta: quoted ttl on hop 2");
+
+    /* TTL 3: administratively prohibited -> code name, and the quote shows a rewritten destination. */
+    n = make_te_v4(pkt, "10.0.3.3", "192.0.2.70", ICMP_TYPE_DEST_UNREACH, 13, j->probe_id, 3);
+    tr_on_response(&ctx, pkt, n, j->tr.hops[3].sent_usec[0] + 9000, st->sock4);
+    f = pub_find("traceroute.hop", "\"hop_number\":3");
+    CHECK(f && strstr(f, "\"icmp_type\":3,\"icmp_code\":13,\"icmp_code_name\":\"admin_prohibited\",\"reply\":{") != NULL,
+          "meta: icmp_code_name after icmp_code");
+    CHECK(f && strstr(f, "\"dst_changed\":false") != NULL, "meta: destination not rewritten");
+
+    /* A silent hop carries no metadata keys. */
+    tr_shutdown(&ctx);
+    fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    st = ctx.userdata;
+    struct ps_job r2 = make_job("S", "192.0.2.71", "icmp");
+    tr_on_job(&ctx, &r2);
+    advance(&ctx, 200);
+    j = job_by_id(st, "S");
+    n = make_te_v4(pkt, "10.0.3.9", "192.0.2.71", ICMP_TYPE_TIME_EXCEEDED, 0, j->probe_id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 800 + 800 + 1500 + 50);
+    f = pub_find("traceroute.hop", "\"hop_number\":1,\"address\":\"\"");
+    CHECK(f && strstr(f, "\"reply\"") == NULL && strstr(f, "\"quote\"") == NULL, "meta: silent hop has no metadata");
+    tr_shutdown(&ctx);
+}
+
+/* If the hop JSON cannot be built with metadata, the hop still goes out without it. */
+static void test_hop_frame_meta_overflow_fallback(void)
+{
+    printf("test_hop_frame_meta_overflow_fallback:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("O", "192.0.2.72", "icmp");
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    struct trace_job *j = job_by_id(st, "O");
+    uint8_t pkt[256];
+
+    g_hop_json_cap = 260;      /* room for the plain hop, not for the metadata */
+    uint32_t n = make_te_v4_mpls(pkt, "10.0.4.1", "192.0.2.72", j->probe_id, 1, 247);
+    tr_on_response(&ctx, pkt, n, j->tr.hops[1].sent_usec[0] + 5000, st->sock4);
+    g_hop_json_cap = PS_TR_HOP_JSON_MAX;
+    const char *f = pub_find("traceroute.hop", "\"hop_number\":1");
+    CHECK(f != NULL, "overflow: the hop is still published");
+    CHECK(f && strstr(f, "\"address\":\"10.0.4.1\"") != NULL && strstr(f, "\"icmp_code\":0}") != NULL,
+          "overflow: published without metadata keys");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -1024,6 +1137,8 @@ int main(void)
     test_silent_ttl_does_not_stall();
     test_slide_stops_at_destination();
     test_timeout_follows_path_rtt();
+    test_hop_frame_metadata();
+    test_hop_frame_meta_overflow_fallback();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

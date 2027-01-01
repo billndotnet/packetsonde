@@ -489,16 +489,17 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
 /* Publishing                                                           */
 /* ------------------------------------------------------------------ */
 
-/* traceroute.hop. correction = 1 marks a late reply for a TTL that was
- * already published as silent: same fields, plus "correction":true; the
- * consumer replaces its hop for (job_id, hop_number). */
-static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
-                        int hop_number, const struct ps_tr_hop *hop,
-                        const char *hostname, int correction)
+/* Cap on the hop JSON (tests lower it to exercise the no-metadata fallback). */
+static size_t g_hop_json_cap = PS_TR_HOP_JSON_MAX;
+
+/* Build one traceroute.hop payload. Returns its length, or <= 0 if it does
+ * not fit in `cap`. with_meta = 0 leaves the reply metadata keys out. */
+static int build_hop_json(char *buf, size_t cap, const struct trace_job *job,
+                          int hop_number, const struct ps_tr_hop *hop,
+                          const char *hostname, int correction, int with_meta)
 {
-    char buf[1024];
     struct ps_json j;
-    ps_json_init(&j, buf, sizeof(buf));
+    ps_json_init(&j, buf, cap);
 
     const char *addr = hop->replied ? hop->addr : "";
 
@@ -522,12 +523,35 @@ static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
         if (hop->icmp_type >= 0) {
             ps_json_key_int(&j, "icmp_type", hop->icmp_type);
             ps_json_key_int(&j, "icmp_code", hop->icmp_code);
+            if (with_meta) {
+                const char *cn = ps_rm_icmp_code_name(job->af, hop->icmp_type, hop->icmp_code);
+                if (cn) ps_json_key_string(&j, "icmp_code_name", cn);
+            }
         }
+        if (with_meta) ps_reply_meta_json(&j, &hop->meta);
     }
     if (correction) ps_json_key_bool(&j, "correction", 1);
     ps_json_object_end(&j);
+    return ps_json_finish(&j);
+}
 
-    int jlen = ps_json_finish(&j);
+/* traceroute.hop. correction = 1 marks a late reply for a TTL that was
+ * already published as silent: same fields, plus "correction":true; the
+ * consumer replaces its hop for (job_id, hop_number). The reply metadata is
+ * best effort: if the frame does not fit with it, it goes out without. */
+static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
+                        int hop_number, const struct ps_tr_hop *hop,
+                        const char *hostname, int correction)
+{
+    char buf[PS_TR_HOP_JSON_MAX];
+    const size_t cap = g_hop_json_cap < sizeof(buf) ? g_hop_json_cap : sizeof(buf);
+    const char *addr = hop->replied ? hop->addr : "";
+
+    int jlen = build_hop_json(buf, cap, job, hop_number, hop, hostname, correction, 1);
+    if (jlen <= 0) {
+        ps_warn("icmp_traceroute: hop %d metadata does not fit; publishing without it", hop_number);
+        jlen = build_hop_json(buf, cap, job, hop_number, hop, hostname, correction, 0);
+    }
     if (jlen > 0) {
         int clients = ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)jlen);
         ps_info("icmp_traceroute: HOP %d %s (%s)%s → published to %d client(s)",
@@ -932,8 +956,17 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         enum ps_tr_kind kind = pr.is_unreach ? PS_TR_KIND_UNREACH
                              : pr.is_time_exceeded ? PS_TR_KIND_TIME_EXCEEDED
                              : PS_TR_KIND_DEST;   /* echo reply => destination reached */
-        if (!ps_tr_on_reply(&tj->tr, ttl, attempt, kind, pr.src_addr,
-                            pr.icmp_type, pr.icmp_code, rx, now))
+        /* Everything else the reply says (reply TTL, quoted TTL, ICMP
+         * extensions, ...) rides on the hop. */
+        struct ps_probe_sent sent;
+        memset(&sent, 0, sizeof(sent));
+        sent.tos_known = 1;
+        snprintf(sent.dst, sizeof(sent.dst), "%s", tj->dest_addr_str);
+        struct ps_reply_meta meta;
+        ps_reply_meta_parse(resp_af, pkt, len, &sent, &meta);
+
+        if (!ps_tr_on_reply_meta(&tj->tr, ttl, attempt, kind, pr.src_addr,
+                                 pr.icmp_type, pr.icmp_code, &meta, rx, now))
             continue;
         icmp_tr_reap(tj, now);
         break;
