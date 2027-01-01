@@ -37,6 +37,7 @@
  * engine is deterministic under test.
  */
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "reply_meta.h"
@@ -164,6 +165,16 @@ int  ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind 
                          const char *addr, int icmp_type, int icmp_code,
                          const struct ps_reply_meta *meta,
                          uint64_t rx_usec, uint64_t now);
+
+/* Build one traceroute.hop payload for an engine hop: the fields every
+ * module publishes, then the reply metadata. `dest_kind` names a destination
+ * reply for this probe type ("echo_reply", "port_unreachable", "tcp_reply").
+ * The metadata is best effort: if the frame does not fit with it, it is
+ * built without. Returns the length, or <= 0 if even that does not fit. */
+int  ps_tr_hop_json(char *buf, size_t cap, const char *job_id, const char *destination,
+                    const char *dest_ip, int af, int hop_number, const struct ps_tr_hop *hop,
+                    const char *hostname, const char *dest_kind, int correction);
+void ps_tr_set_hop_json_cap(size_t cap);   /* tests: lower the frame size limit; 0 = default */
 
 /* Drive timeouts and scheduled sends. */
 void ps_tr_tick(struct ps_tr *t, uint64_t now);

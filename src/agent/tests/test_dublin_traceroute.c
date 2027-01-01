@@ -20,7 +20,7 @@ static int tests_run, tests_passed;
 #define MAX_SENT 512
 static struct { uint16_t sport, dport, ip_id, ulen; uint8_t ttl; } g_sent[MAX_SENT];
 static int g_sent_n, g_next_handle, g_pub_n;
-static struct { char ch[64]; char json[2048]; } g_pub[256];
+static struct { char ch[64]; char json[PS_TR_HOP_JSON_MAX]; } g_pub[256];
 
 static uint64_t g_now;
 static uint64_t fake_clock(void) { return g_now; }
@@ -355,6 +355,76 @@ static void test_dublin_stable_flow_ports(void)
     dublin_shutdown(&ctx);
 }
 
+/* Turn a 56-byte ICMP error into a 168-byte one: quote padded to 128 bytes
+ * (RFC 4884 length 32 words) plus an RFC 4950 label stack with one entry
+ * (label 24015, bottom of stack, TTL 1). */
+static uint32_t add_mpls_ext(uint8_t *pkt, uint8_t reply_ttl, uint8_t quoted_ttl)
+{
+    memset(pkt + 56, 0, 168 - 56);
+    pkt[8]  = reply_ttl;
+    pkt[36] = quoted_ttl;
+    pkt[25] = 32;
+    uint8_t *e = pkt + 20 + 8 + 128;
+    e[0] = 0x20;
+    e[4] = 0; e[5] = 8; e[6] = 1; e[7] = 1;
+    const uint32_t lse = (24015u << 12) | (1u << 8) | 1u;
+    e[8] = (uint8_t)(lse >> 24); e[9] = (uint8_t)(lse >> 16); e[10] = (uint8_t)(lse >> 8); e[11] = (uint8_t)lse;
+    uint32_t sum = 0;
+    for (int i = 0; i < 12; i += 2) sum += (uint32_t)((e[i] << 8) | e[i + 1]);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    const uint16_t ck = (uint16_t)~sum;
+    e[2] = (uint8_t)(ck >> 8); e[3] = (uint8_t)ck;
+    return 168;
+}
+
+static const char *dpub_find(const char *ch, const char *needle)
+{
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].ch, ch) == 0 && strstr(g_pub[i].json, needle)) return g_pub[i].json;
+    return NULL;
+}
+
+/* Dublin hops carry the reply metadata too, for the probe in flight and for
+ * a late correction; silent hops carry none. */
+static void test_dublin_hop_metadata(void)
+{
+    printf("test_dublin_hop_metadata:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    dublin_init(&ctx);
+    struct dublin_state *st = ctx.userdata;
+    struct ps_job r = dreq("DM", "192.0.2.87");
+    dublin_on_job(&ctx, &r);
+    struct dublin_trace_job *j = djob(st, "DM");
+    advance(&ctx, 50);
+    uint8_t pkt[256];
+
+    /* Flow 0, hop 1: answered by a labelled router. */
+    uint32_t n = mk_att(pkt, "10.0.9.1", "192.0.2.87", ICMP_TYPE_TIME_EXCEEDED, 0,
+                        j->flows[0].src_port, dublin_ip_id(j->job_index, 1), 0);
+    n = add_mpls_ext(pkt, 247, 1);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    const char *f = dpub_find("traceroute.hop", "\"address\":\"10.0.9.1\"");
+    CHECK(f != NULL, "dublin meta: hop published");
+    CHECK(f && strstr(f, "\"is_filtered\":false,\"reply\":{\"ttl\":247,\"init_ttl\":255,\"return_hops\":8,") != NULL,
+          "dublin meta: reply object");
+    CHECK(f && strstr(f, "\"mpls\":[{\"label\":24015,\"tc\":0,\"s\":true,\"ttl\":1}]") != NULL, "dublin meta: mpls label");
+    CHECK(f && strstr(f, "\"flow_id\":0,\"flow_count\":6,") != NULL && strstr(f, "\"method\":\"dublin\"}") != NULL,
+          "dublin meta: flow keys unchanged");
+
+    /* Flow 1, hop 1: silent, then a late labelled reply -> correction with metadata. */
+    advance(&ctx, 800 + 800 + 1500 + 50);
+    f = dpub_find("traceroute.hop", "\"is_filtered\":true");
+    CHECK(f && strstr(f, "\"reply\"") == NULL && strstr(f, "\"mpls\"") == NULL, "dublin meta: silent hop has none");
+    n = mk_att(pkt, "10.0.9.2", "192.0.2.87", ICMP_TYPE_TIME_EXCEEDED, 0,
+               j->flows[1].src_port, dublin_ip_id(j->job_index, 1), 0);
+    n = add_mpls_ext(pkt, 250, 1);
+    dublin_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    f = dpub_find("traceroute.hop", "\"correction\":true");
+    CHECK(f && strstr(f, "\"address\":\"10.0.9.2\"") != NULL && strstr(f, "\"reply\":{\"ttl\":250,") != NULL &&
+          strstr(f, "\"mpls\":[") != NULL, "dublin meta: late correction carries metadata");
+    dublin_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_dublin_traceroute ===\n");
@@ -366,6 +436,7 @@ int main(void)
     test_dublin_late_correction();
     test_dublin_paced();
     test_dublin_stable_flow_ports();
+    test_dublin_hop_metadata();
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
     if (tests_passed != tests_run) { printf("SOME TESTS FAILED\n"); return 1; }
     printf("All tests passed.\n");

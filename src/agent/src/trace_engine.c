@@ -4,6 +4,7 @@
  */
 
 #include "trace_engine.h"
+#include "json.h"
 #include "platform/platform.h"
 
 #include <string.h>
@@ -351,4 +352,61 @@ int ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind k
 void ps_tr_tick(struct ps_tr *t, uint64_t now)
 {
     step(t, now);
+}
+
+/* ---- traceroute.hop payload ------------------------------------------- */
+
+static size_t g_hop_json_cap;   /* 0 = no extra limit */
+void ps_tr_set_hop_json_cap(size_t cap) { g_hop_json_cap = cap; }
+
+static int hop_json(char *buf, size_t cap, const char *job_id, const char *destination,
+                    const char *dest_ip, int af, int hop_number, const struct ps_tr_hop *hop,
+                    const char *hostname, const char *dest_kind, int correction, int with_meta)
+{
+    struct ps_json j;
+    ps_json_init(&j, buf, cap);
+
+    ps_json_object_begin(&j);
+    ps_json_key_string(&j, "job_id",      job_id);
+    ps_json_key_string(&j, "destination", destination);
+    ps_json_key_string(&j, "dest_ip",     dest_ip);
+    ps_json_key_int   (&j, "hop_number",  hop_number);
+    ps_json_key_string(&j, "address",     hop->replied ? hop->addr : "");
+    ps_json_key_string(&j, "hostname",    hostname ? hostname : "");
+
+    ps_json_array_begin(&j, "rtts");
+    if (hop->replied) ps_json_array_double(&j, hop->rtt_ms);
+    ps_json_array_end(&j);
+
+    ps_json_key_bool(&j, "is_filtered", !hop->replied);
+    if (hop->replied) {   /* additive annotations (only on answered hops) */
+        ps_json_key_string(&j, "reply_kind",
+                           hop->kind == PS_TR_KIND_UNREACH ? "unreachable"
+                           : hop->kind == PS_TR_KIND_DEST ? dest_kind : "time_exceeded");
+        if (hop->icmp_type >= 0) {
+            ps_json_key_int(&j, "icmp_type", hop->icmp_type);
+            ps_json_key_int(&j, "icmp_code", hop->icmp_code);
+            if (with_meta) {
+                const char *cn = ps_rm_icmp_code_name(af, hop->icmp_type, hop->icmp_code);
+                if (cn) ps_json_key_string(&j, "icmp_code_name", cn);
+            }
+        }
+        if (with_meta) ps_reply_meta_json(&j, &hop->meta);
+    }
+    if (correction) ps_json_key_bool(&j, "correction", 1);
+    ps_json_object_end(&j);
+    return ps_json_finish(&j);
+}
+
+int ps_tr_hop_json(char *buf, size_t cap, const char *job_id, const char *destination,
+                   const char *dest_ip, int af, int hop_number, const struct ps_tr_hop *hop,
+                   const char *hostname, const char *dest_kind, int correction)
+{
+    if (g_hop_json_cap && g_hop_json_cap < cap) cap = g_hop_json_cap;
+    int n = hop_json(buf, cap, job_id, destination, dest_ip, af, hop_number, hop,
+                     hostname, dest_kind, correction, 1);
+    if (n <= 0)   /* the hop matters more than its metadata */
+        n = hop_json(buf, cap, job_id, destination, dest_ip, af, hop_number, hop,
+                     hostname, dest_kind, correction, 0);
+    return n;
 }

@@ -277,7 +277,7 @@ static void test_wrong_icmp_type_rejected(void)
 /* ------------------------------------------------------------------ */
 
 #define FAKE_MAX_PUB 128
-static struct { char channel[64]; char json[1024]; } g_pub[FAKE_MAX_PUB];
+static struct { char channel[64]; char json[PS_TR_HOP_JSON_MAX]; } g_pub[FAKE_MAX_PUB];
 static int g_pub_n, g_next_handle;
 #define USENT_MAX 1024
 static struct { uint16_t sport, dport, ulen; uint8_t ttl; } g_sent[USENT_MAX];
@@ -608,6 +608,70 @@ static void test_udp_length_identifies_probe(void)
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 
+/* Turn a 56-byte ICMP error into a 168-byte one: quote padded to 128 bytes
+ * (RFC 4884 length 32 words) plus an RFC 4950 label stack with one entry
+ * (label 24015, bottom of stack, TTL 1). */
+static uint32_t add_mpls_ext(uint8_t *pkt, uint8_t reply_ttl, uint8_t quoted_ttl)
+{
+    memset(pkt + 56, 0, 168 - 56);
+    pkt[8]  = reply_ttl;
+    pkt[36] = quoted_ttl;
+    pkt[25] = 32;
+    uint8_t *e = pkt + 20 + 8 + 128;
+    e[0] = 0x20;
+    e[4] = 0; e[5] = 8; e[6] = 1; e[7] = 1;
+    const uint32_t lse = (24015u << 12) | (1u << 8) | 1u;
+    e[8] = (uint8_t)(lse >> 24); e[9] = (uint8_t)(lse >> 16); e[10] = (uint8_t)(lse >> 8); e[11] = (uint8_t)lse;
+    uint32_t sum = 0;
+    for (int i = 0; i < 12; i += 2) sum += (uint32_t)((e[i] << 8) | e[i + 1]);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    const uint16_t ck = (uint16_t)~sum;
+    e[2] = (uint8_t)(ck >> 8); e[3] = (uint8_t)ck;
+    return 168;
+}
+
+static const char *upub_find(const char *ch, const char *needle)
+{
+    for (int i = 0; i < g_pub_n; i++)
+        if (strcmp(g_pub[i].channel, ch) == 0 && strstr(g_pub[i].json, needle)) return g_pub[i].json;
+    return NULL;
+}
+
+/* A UDP trace hop carries what the ICMP error said beyond the responder. */
+static void test_udp_hop_metadata(void)
+{
+    printf("test_udp_hop_metadata:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("UM", "192.0.2.90");
+    udp_tr_on_job(&ctx, &r);
+    struct udp_trace_job *j = ujob(st, "UM");
+    uint8_t pkt[256];
+
+    uint32_t n = make_reply_v4_len(pkt, "10.9.0.1", "192.0.2.90", ICMP_TYPE_TIME_EXCEEDED, 0,
+                                   j->src_port, UDP_TR_DST_PORT, udp_tr_len(1, 0));
+    n = add_mpls_ext(pkt, 247, 1);
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    const char *f = upub_find("traceroute.hop", "\"hop_number\":1");
+    CHECK(f != NULL, "udp meta: hop 1 published");
+    CHECK(f && strstr(f, "\"reply_kind\":\"time_exceeded\",\"icmp_type\":11,\"icmp_code\":0,\"reply\":{\"ttl\":247,\"init_ttl\":255,\"return_hops\":8,") != NULL,
+          "udp meta: reply object after the existing keys");
+    CHECK(f && strstr(f, "\"quote\":{\"ttl\":1,\"bytes\":128,") != NULL, "udp meta: quote object");
+    CHECK(f && strstr(f, "\"mpls\":[{\"label\":24015,\"tc\":0,\"s\":true,\"ttl\":1}]") != NULL, "udp meta: mpls label");
+
+    /* The destination's port-unreachable: reply kind unchanged, code named. */
+    advance(&ctx, 200);                                   /* TTL 2 is out (sends are staggered) */
+    n = make_reply_v4_len(pkt, "192.0.2.90", "192.0.2.90", ICMP_TYPE_DEST_UNREACHABLE, 3,
+                          j->src_port, UDP_TR_DST_PORT, udp_tr_len(2, 0));
+    pkt[8] = 52;
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    f = upub_find("traceroute.hop", "\"hop_number\":2");
+    CHECK(f && strstr(f, "\"reply_kind\":\"port_unreachable\",\"icmp_type\":3,\"icmp_code\":3,\"icmp_code_name\":\"port_unreachable\",\"reply\":{\"ttl\":52,\"init_ttl\":64,\"return_hops\":12,") != NULL,
+          "udp meta: destination reply keeps its kind, gains code name and reply ttl");
+    udp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_udp_traceroute ===\n");
@@ -623,6 +687,7 @@ int main(void)
     test_udp_windowed_retry_late();
     test_udp_dead_gap();
     test_udp_length_identifies_probe();
+    test_udp_hop_metadata();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

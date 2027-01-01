@@ -1102,10 +1102,10 @@ static void test_hop_frame_meta_overflow_fallback(void)
     struct trace_job *j = job_by_id(st, "O");
     uint8_t pkt[256];
 
-    g_hop_json_cap = 260;      /* room for the plain hop, not for the metadata */
+    ps_tr_set_hop_json_cap(260);   /* room for the plain hop, not for the metadata */
     uint32_t n = make_te_v4_mpls(pkt, "10.0.4.1", "192.0.2.72", j->probe_id, 1, 247);
     tr_on_response(&ctx, pkt, n, j->tr.hops[1].sent_usec[0] + 5000, st->sock4);
-    g_hop_json_cap = PS_TR_HOP_JSON_MAX;
+    ps_tr_set_hop_json_cap(0);
     const char *f = pub_find("traceroute.hop", "\"hop_number\":1");
     CHECK(f != NULL, "overflow: the hop is still published");
     CHECK(f && strstr(f, "\"address\":\"10.0.4.1\"") != NULL && strstr(f, "\"icmp_code\":0}") != NULL,

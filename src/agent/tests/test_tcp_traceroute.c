@@ -377,7 +377,7 @@ static void test_learn_src_loopback(void)
 }
 
 #define TFAKE_MAX 64
-static struct { char ch[64]; char json[1024]; } g_tpub[TFAKE_MAX];
+static struct { char ch[64]; char json[PS_TR_HOP_JSON_MAX]; } g_tpub[TFAKE_MAX];
 static int g_tpub_n, g_thandle;
 static uint8_t g_last_pkt[64];
 static int t_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return g_thandle++; }
@@ -804,6 +804,87 @@ static void test_tcp_port_per_probe(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* Turn a 56-byte ICMP error into a 168-byte one: quote padded to 128 bytes
+ * (RFC 4884 length 32 words) plus an RFC 4950 label stack with one entry
+ * (label 24015, bottom of stack, TTL 1). */
+static uint32_t add_mpls_ext(uint8_t *pkt, uint8_t reply_ttl, uint8_t quoted_ttl)
+{
+    memset(pkt + 56, 0, 168 - 56);
+    pkt[8]  = reply_ttl;
+    pkt[36] = quoted_ttl;
+    pkt[25] = 32;
+    uint8_t *e = pkt + 20 + 8 + 128;
+    e[0] = 0x20;
+    e[4] = 0; e[5] = 8; e[6] = 1; e[7] = 1;
+    const uint32_t lse = (24015u << 12) | (1u << 8) | 1u;
+    e[8] = (uint8_t)(lse >> 24); e[9] = (uint8_t)(lse >> 16); e[10] = (uint8_t)(lse >> 8); e[11] = (uint8_t)lse;
+    uint32_t sum = 0;
+    for (int i = 0; i < 12; i += 2) sum += (uint32_t)((e[i] << 8) | e[i + 1]);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    const uint16_t ck = (uint16_t)~sum;
+    e[2] = (uint8_t)(ck >> 8); e[3] = (uint8_t)ck;
+    return 168;
+}
+
+static const char *tpub_find(const char *ch, const char *needle)
+{
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, ch) == 0 && strstr(g_tpub[i].json, needle)) return g_tpub[i].json;
+    return NULL;
+}
+
+/* A TCP trace hop carries the ICMP error's metadata; the destination hop
+ * carries the SYN-ACK's TCP fields; a rewritten source in the quote shows. */
+static void test_tcp_hop_metadata(void)
+{
+    printf("test_tcp_hop_metadata:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("TM", "192.0.2.91", 443);
+    tcp_tr_on_job(&ctx, &r);
+    tadvance(&ctx, 100);
+    struct tcp_trace_job *j = tjob(st, "TM");
+    inet_pton(AF_INET, "198.51.100.2", &j->src4);          /* our source toward the target */
+    uint8_t pkt[256];
+    struct in_addr a;
+
+    /* TTL 1: labelled hop; the quote still carries our source. */
+    uint32_t n = mk_icmp_quote(pkt, "10.9.1.1", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0, tport(1), 1);
+    inet_pton(AF_INET, "198.51.100.2", &a); memcpy(pkt + 40, &a, 4);
+    n = add_mpls_ext(pkt, 247, 1);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    const char *f = tpub_find("traceroute.hop", "\"hop_number\":1");
+    CHECK(f && strstr(f, "\"mpls\":[{\"label\":24015,\"tc\":0,\"s\":true,\"ttl\":1}]") != NULL, "tcp meta: mpls label");
+    CHECK(f && strstr(f, "\"reply\":{\"ttl\":247,\"init_ttl\":255,\"return_hops\":8,") != NULL, "tcp meta: reply object");
+    CHECK(f && strstr(f, "\"src_changed\":false") != NULL, "tcp meta: source intact at hop 1");
+
+    /* TTL 2: behind a NAT, the quote shows a different source. */
+    n = mk_icmp_quote(pkt, "10.9.1.2", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0, tport(2), 2);
+    inet_pton(AF_INET, "100.64.7.7", &a); memcpy(pkt + 40, &a, 4);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    f = tpub_find("traceroute.hop", "\"hop_number\":2");
+    CHECK(f && strstr(f, "\"src_changed\":true") != NULL, "tcp meta: rewritten source reported");
+
+    /* TTL 3: the destination's SYN-ACK with MSS 1460, window scale 7, SACK. */
+    memset(pkt, 0, sizeof(pkt));
+    uint32_t m = mk_tcp_reply(pkt, "192.0.2.91", tport(3), TCP_FLAG_SYN | TCP_FLAG_ACK, 3u + 1u);
+    pkt[8] = 52;
+    pkt[32] = 0x80;                                           /* data offset 8 words: 12 bytes of options */
+    pkt[34] = 0xff; pkt[35] = 0xff;                           /* window */
+    const uint8_t opts[12] = { 2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 1, 1 };
+    memcpy(pkt + 40, opts, sizeof(opts));
+    m += sizeof(opts);
+    tcp_tr_on_response(&ctx, pkt, m, 0, st->tcp_sock4);
+    f = tpub_find("traceroute.hop", "\"hop_number\":3");
+    CHECK(f && strstr(f, "\"reply_kind\":\"tcp_reply\",\"reply\":{\"ttl\":52,\"init_ttl\":64,\"return_hops\":12,") != NULL,
+          "tcp meta: destination hop reply ttl");
+    CHECK(f && strstr(f, "\"tcp\":{\"flags\":\"SA\",\"window\":65535,\"mss\":1460,\"wscale\":7,\"sack\":true,\"ts\":false}") != NULL,
+          "tcp meta: SYN-ACK fields on the destination hop");
+    CHECK(f && strstr(f, "\"quote\"") == NULL, "tcp meta: no quote on a TCP reply");
+    tcp_tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -822,6 +903,7 @@ int main(void)
     test_tcp_reply_from_capture();
     test_tcp_dead_gap();
     test_tcp_port_per_probe();
+    test_tcp_hop_metadata();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

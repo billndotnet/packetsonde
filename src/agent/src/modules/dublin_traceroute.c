@@ -40,7 +40,8 @@
 #include "rdns.h"
 #include "log.h"
 #include "platform/platform.h"
-#include "trace_engine.h"   /* ps_tr_now, PS_TR_* retry constants */
+#include "trace_engine.h"   /* ps_tr_now, PS_TR_* retry constants, PS_TR_HOP_JSON_MAX */
+#include "reply_meta.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -119,6 +120,7 @@ struct dublin_trace_job {
     double   probe_rtt_ms;
     char     reply_addr[64];
     int      reply_is_dest;     /* ICMP port unreachable = destination reached */
+    struct ps_reply_meta reply_meta;   /* what else the in-flight probe's reply said */
 };
 
 struct dublin_state {
@@ -359,20 +361,17 @@ static void dublin_resolve_hostname(const char *addr_str,
 /* Publishing                                                           */
 /* ------------------------------------------------------------------ */
 
-static void dublin_publish_hop(ps_module_ctx_t *ctx,
-                                const struct dublin_trace_job *job,
-                                int hop_number,
-                                int flow_id,
-                                const char *addr,
-                                const char *hostname,
-                                double rtt_ms,
-                                int replied,
-                                int is_filtered,
-                                int correction)
+/* Build one Dublin traceroute.hop payload; returns its length or <= 0 if it
+ * does not fit. `meta` (may be NULL) is what else the reply said. */
+static int dublin_hop_json(char *buf, size_t cap,
+                           const struct dublin_trace_job *job,
+                           int hop_number, int flow_id,
+                           const char *addr, const char *hostname,
+                           double rtt_ms, int replied, int is_filtered,
+                           int correction, const struct ps_reply_meta *meta)
 {
-    char buf[1024];
     struct ps_json j;
-    ps_json_init(&j, buf, sizeof(buf));
+    ps_json_init(&j, buf, cap);
 
     ps_json_object_begin(&j);
     ps_json_key_string(&j, "job_id",         job->job_id);
@@ -389,6 +388,7 @@ static void dublin_publish_hop(ps_module_ctx_t *ctx,
     ps_json_array_end(&j);
 
     ps_json_key_bool  (&j, "is_filtered",    is_filtered);
+    if (meta && replied && !is_filtered) ps_reply_meta_json(&j, meta);
     ps_json_key_int   (&j, "flow_id",        flow_id);
     ps_json_key_int   (&j, "flow_count",     job->flow_count);
     ps_json_key_int   (&j, "flow_src_port",  job->flows[flow_id].src_port);
@@ -397,10 +397,28 @@ static void dublin_publish_hop(ps_module_ctx_t *ctx,
      * replaces its hop for (job_id, flow_id, hop_number). */
     if (correction) ps_json_key_bool(&j, "correction", 1);
     ps_json_object_end(&j);
+    return ps_json_finish(&j);
+}
 
-    if (ps_json_finish(&j) > 0) {
-        ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)j.len);
-    }
+static void dublin_publish_hop(ps_module_ctx_t *ctx,
+                                const struct dublin_trace_job *job,
+                                int hop_number,
+                                int flow_id,
+                                const char *addr,
+                                const char *hostname,
+                                double rtt_ms,
+                                int replied,
+                                int is_filtered,
+                                int correction,
+                                const struct ps_reply_meta *meta)
+{
+    char buf[PS_TR_HOP_JSON_MAX];
+    int n = dublin_hop_json(buf, sizeof(buf), job, hop_number, flow_id, addr, hostname,
+                            rtt_ms, replied, is_filtered, correction, meta);
+    if (n <= 0 && meta)   /* the hop matters more than its metadata */
+        n = dublin_hop_json(buf, sizeof(buf), job, hop_number, flow_id, addr, hostname,
+                            rtt_ms, replied, is_filtered, correction, NULL);
+    if (n > 0) ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)n);
 }
 
 /*
@@ -612,7 +630,7 @@ static void dublin_finish(struct dublin_trace_job *job)
  * published silent, record it and publish a correction. Returns 1 if used. */
 static int dublin_late_reply(ps_module_ctx_t *ctx, struct dublin_trace_job *tj,
                              int flow, int ttl, int attempt, const char *addr,
-                             uint64_t rx)
+                             uint64_t rx, const struct ps_reply_meta *meta)
 {
     if (ttl < 1 || ttl > DUBLIN_MAX_HOPS || ttl > tj->flows[flow].hop_count) return 0;
     char *rec = tj->flows[flow].hop_ips[ttl - 1];
@@ -625,7 +643,7 @@ static int dublin_late_reply(ps_module_ctx_t *ctx, struct dublin_trace_job *tj,
     char hostname[NI_MAXHOST] = {0};
     dublin_resolve_hostname(addr, hostname, sizeof(hostname));
     double rtt = rx > sent ? (double)(rx - sent) / 1000.0 : 0.0;
-    dublin_publish_hop(ctx, tj, ttl, flow, addr, hostname, rtt, 1, 0, 1);
+    dublin_publish_hop(ctx, tj, ttl, flow, addr, hostname, rtt, 1, 0, 1, meta);
     ps_info("dublin_traceroute: job '%s' late reply flow %d hop %d from %s: correction published",
             tj->job_id, flow, ttl, addr);
     return 1;
@@ -727,7 +745,8 @@ static void dublin_advance(ps_module_ctx_t *ctx, struct dublin_state *st,
     /* Publish hop */
     dublin_publish_hop(ctx, job, hop, flow,
                        hop_addr, hostname,
-                       job->probe_rtt_ms, replied, is_filtered, 0);
+                       job->probe_rtt_ms, replied, is_filtered, 0,
+                       (replied && !is_filtered) ? &job->reply_meta : NULL);
 
     /* Check if all flows done at this hop, or job complete. A flow is done
      * once it reached the destination or hit an ICMP unreachable. */
@@ -945,11 +964,19 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
             if (tj->flows[f].src_port == pr.src_port) { flow = f; break; }
         if (flow < 0) continue;
 
+        /* Everything else the reply says rides on the hop. */
+        struct ps_probe_sent probe;
+        memset(&probe, 0, sizeof(probe));
+        probe.tos_known = 1;
+        snprintf(probe.dst, sizeof(probe.dst), "%s", tj->dest_addr_str);
+        struct ps_reply_meta meta;
+        ps_reply_meta_parse(AF_INET, pkt, len, &probe, &meta);
+
         const int in_flight = tj->active && !tj->probe_replied &&
                               flow == tj->cur_flow && ttl == tj->cur_hop &&
                               tj->cur_flow < tj->flow_count;
         if (!in_flight) {
-            if (dublin_late_reply(ctx, tj, flow, ttl, pr.attempt, pr.src_addr, rx)) break;
+            if (dublin_late_reply(ctx, tj, flow, ttl, pr.attempt, pr.src_addr, rx, &meta)) break;
             continue;
         }
 
@@ -962,6 +989,7 @@ static void dublin_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
         tj->probe_replied = 1;
         tj->probe_rtt_ms  = rx > sent ? (double)(rx - sent) / 1000.0 : 0.0;
         strncpy(tj->reply_addr, pr.src_addr, sizeof(tj->reply_addr) - 1);
+        tj->reply_meta    = meta;
 
         /* Port Unreachable = destination reached for this flow; any other
          * unreachable ends this flow's path (reached if the destination

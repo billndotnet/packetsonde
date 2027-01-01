@@ -489,69 +489,18 @@ static struct icmp_parse_result parse_icmpv6_response(const uint8_t *pkt,
 /* Publishing                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Cap on the hop JSON (tests lower it to exercise the no-metadata fallback). */
-static size_t g_hop_json_cap = PS_TR_HOP_JSON_MAX;
-
-/* Build one traceroute.hop payload. Returns its length, or <= 0 if it does
- * not fit in `cap`. with_meta = 0 leaves the reply metadata keys out. */
-static int build_hop_json(char *buf, size_t cap, const struct trace_job *job,
-                          int hop_number, const struct ps_tr_hop *hop,
-                          const char *hostname, int correction, int with_meta)
-{
-    struct ps_json j;
-    ps_json_init(&j, buf, cap);
-
-    const char *addr = hop->replied ? hop->addr : "";
-
-    ps_json_object_begin(&j);
-    ps_json_key_string(&j, "job_id",      job->job_id);
-    ps_json_key_string(&j, "destination", job->destination);
-    ps_json_key_string(&j, "dest_ip",     job->dest_addr_str);
-    ps_json_key_int   (&j, "hop_number",  hop_number);
-    ps_json_key_string(&j, "address",     addr);
-    ps_json_key_string(&j, "hostname",    hostname ? hostname : "");
-
-    ps_json_array_begin(&j, "rtts");
-    if (hop->replied) ps_json_array_double(&j, hop->rtt_ms);
-    ps_json_array_end(&j);
-
-    ps_json_key_bool(&j, "is_filtered", !hop->replied);
-    if (hop->replied) {   /* additive annotations (only on answered hops) */
-        ps_json_key_string(&j, "reply_kind",
-                           hop->kind == PS_TR_KIND_UNREACH ? "unreachable"
-                           : hop->kind == PS_TR_KIND_DEST ? "echo_reply" : "time_exceeded");
-        if (hop->icmp_type >= 0) {
-            ps_json_key_int(&j, "icmp_type", hop->icmp_type);
-            ps_json_key_int(&j, "icmp_code", hop->icmp_code);
-            if (with_meta) {
-                const char *cn = ps_rm_icmp_code_name(job->af, hop->icmp_type, hop->icmp_code);
-                if (cn) ps_json_key_string(&j, "icmp_code_name", cn);
-            }
-        }
-        if (with_meta) ps_reply_meta_json(&j, &hop->meta);
-    }
-    if (correction) ps_json_key_bool(&j, "correction", 1);
-    ps_json_object_end(&j);
-    return ps_json_finish(&j);
-}
-
 /* traceroute.hop. correction = 1 marks a late reply for a TTL that was
  * already published as silent: same fields, plus "correction":true; the
- * consumer replaces its hop for (job_id, hop_number). The reply metadata is
- * best effort: if the frame does not fit with it, it goes out without. */
+ * consumer replaces its hop for (job_id, hop_number). */
 static void publish_hop(ps_module_ctx_t *ctx, const struct trace_job *job,
                         int hop_number, const struct ps_tr_hop *hop,
                         const char *hostname, int correction)
 {
     char buf[PS_TR_HOP_JSON_MAX];
-    const size_t cap = g_hop_json_cap < sizeof(buf) ? g_hop_json_cap : sizeof(buf);
     const char *addr = hop->replied ? hop->addr : "";
 
-    int jlen = build_hop_json(buf, cap, job, hop_number, hop, hostname, correction, 1);
-    if (jlen <= 0) {
-        ps_warn("icmp_traceroute: hop %d metadata does not fit; publishing without it", hop_number);
-        jlen = build_hop_json(buf, cap, job, hop_number, hop, hostname, correction, 0);
-    }
+    int jlen = ps_tr_hop_json(buf, sizeof(buf), job->job_id, job->destination, job->dest_addr_str,
+                              job->af, hop_number, hop, hostname, "echo_reply", correction);
     if (jlen > 0) {
         int clients = ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)jlen);
         ps_info("icmp_traceroute: HOP %d %s (%s)%s → published to %d client(s)",
