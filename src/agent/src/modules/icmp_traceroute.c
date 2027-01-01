@@ -36,6 +36,7 @@
 #include "log.h"
 #include "platform/platform.h"
 #include "trace_engine.h"
+#include "trace_analysis.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -554,7 +555,7 @@ static uint16_t icmp_unique_id(const struct icmp_tr_state *st,
                                const struct trace_job *self, uint16_t cand)
 {
     for (int attempt = 0; attempt < 0x10000; attempt++, cand++) {
-        if (cand == 0) continue;
+        if (cand == 0 || cand == PS_TR_PING_ICMP_ID) continue;   /* the hop-ping id is nobody's */
         int clash = 0;
         for (int i = 0; i < ICMP_TR_MAX_JOBS && !clash; i++) {
             const struct trace_job *o = &st->jobs[i];
@@ -639,10 +640,28 @@ static void icmp_tr_publish_complete(struct ps_tr *t, int reached, int hop_count
     publish_complete(job->ctx, job, reached, hop_count, reason);
 }
 
+/* Engine op: one echo ping to a hop that answered. */
+static uint64_t icmp_tr_send_ping(struct ps_tr *t, const char *addr, uint64_t now)
+{
+    (void)now;
+    struct trace_job *job = (struct trace_job *)t->owner;
+    struct icmp_tr_state *st = (struct icmp_tr_state *)job->ctx->userdata;
+    return ps_trace_ping_send(job->ctx, job->af == AF_INET ? st->sock4 : st->sock6, job->af, addr);
+}
+
+/* Engine op: ping results and MPLS segments, after the trace ended. */
+static void icmp_tr_publish_analysis(struct ps_tr *t)
+{
+    struct trace_job *job = (struct trace_job *)t->owner;
+    ps_trace_analysis_publish(job->ctx, t, job->job_id, job->destination, job->dest_addr_str);
+}
+
 static const struct ps_tr_ops icmp_tr_ops = {
     .send             = icmp_tr_send,
     .publish_hop      = icmp_tr_publish_hop,
     .publish_complete = icmp_tr_publish_complete,
+    .send_ping        = icmp_tr_send_ping,
+    .publish_analysis = icmp_tr_publish_analysis,
 };
 
 /* A finished trace stops being `active` but keeps its slot (`lingering`)
@@ -785,7 +804,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
         static int seeded = 0;
         static uint32_t job_counter = 0;
         if (!seeded) {
-            srand((unsigned)(time(NULL) ^ (getpid() << 16)));
+            srand((unsigned)time(NULL) ^ ((unsigned)getpid() << 16));
             seeded = 1;
         }
         uint16_t rand16 = (uint16_t)(rand() & 0xFFFF);
@@ -816,6 +835,7 @@ static int tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     ps_tr_start(&tj->tr, &icmp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
+    ps_tr_set_hop_ping(&tj->tr, job->hop_ping);
     return 0;
 }
 
@@ -837,6 +857,9 @@ static void tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     ps_debug("icmp_traceroute: on_response len=%u socket_id=%d af=%s",
              len, socket_id, resp_af == AF_INET ? "v4" : "v6");
+
+    /* An answer to a hop ping belongs to the ping cache, not to a trace. */
+    if (ps_trace_ping_on_packet(resp_af, pkt, len, ts_usec ? ts_usec : ps_tr_now())) return;
 
     struct icmp_parse_result pr;
     if (resp_af == AF_INET) {

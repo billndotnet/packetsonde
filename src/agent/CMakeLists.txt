@@ -86,6 +86,7 @@ set(AGENT_CORE_SOURCES
     src/trace_engine.c
     src/reply_meta.c
     src/mpls_infer.c
+    src/trace_analysis.c
     src/modules/icmp_traceroute.c
     src/modules/tcp_traceroute.c
     src/modules/udp_traceroute.c
@@ -275,6 +276,15 @@ target_link_libraries(test_reply_meta PRIVATE packetsonde_lib)
 target_compile_definitions(test_reply_meta PRIVATE PS_TESTING=1)
 add_test(NAME test_reply_meta COMMAND test_reply_meta)
 
+# Test: traceroute.analysis payload and hop ping packets
+add_executable(test_trace_analysis tests/test_trace_analysis.c src/trace_analysis.c src/mpls_infer.c
+    src/trace_engine.c src/reply_meta.c src/platform/unix.c)
+target_include_directories(test_trace_analysis PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(test_trace_analysis PRIVATE packetsonde_lib)
+target_compile_definitions(test_trace_analysis PRIVATE PS_TESTING=1)
+add_test(NAME test_trace_analysis COMMAND test_trace_analysis)
+
 # Test: MPLS tunnel inference (pure)
 add_executable(test_mpls_infer tests/test_mpls_infer.c src/mpls_infer.c)
 target_include_directories(test_mpls_infer PRIVATE
@@ -291,7 +301,7 @@ target_compile_definitions(test_trace_engine_ping PRIVATE PS_TESTING=1)
 add_test(NAME test_trace_engine_ping COMMAND test_trace_engine_ping)
 
 # Test: ICMP traceroute module (includes .c directly — no root or network needed)
-add_executable(test_icmp_traceroute tests/test_icmp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c)
+add_executable(test_icmp_traceroute tests/test_icmp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c src/trace_analysis.c src/mpls_infer.c)
 target_include_directories(test_icmp_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -302,7 +312,7 @@ target_compile_definitions(test_icmp_traceroute PRIVATE PS_TESTING=1)
 add_test(NAME test_icmp_traceroute COMMAND test_icmp_traceroute)
 
 # Test: TCP traceroute module (includes .c directly — no root or network needed)
-add_executable(test_tcp_traceroute tests/test_tcp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c)
+add_executable(test_tcp_traceroute tests/test_tcp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c src/trace_analysis.c src/mpls_infer.c)
 target_include_directories(test_tcp_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(test_tcp_traceroute PRIVATE packetsonde_lib)
@@ -310,7 +320,7 @@ target_compile_definitions(test_tcp_traceroute PRIVATE PS_TESTING=1)
 add_test(NAME test_tcp_traceroute COMMAND test_tcp_traceroute)
 
 # Test: UDP traceroute module (includes .c directly — no root or network needed)
-add_executable(test_udp_traceroute tests/test_udp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c)
+add_executable(test_udp_traceroute tests/test_udp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c src/trace_analysis.c src/mpls_infer.c)
 target_include_directories(test_udp_traceroute PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(test_udp_traceroute PRIVATE packetsonde_lib)

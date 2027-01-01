@@ -287,10 +287,35 @@ static uint64_t fake_clock(void) { return g_now; }
 
 static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
 { (void)c; (void)af; (void)proto; return g_next_handle++; }
+/* Hop pings (ICMP echo requests with id 0x5350) are recorded apart from probes. */
+static struct { char dst[64]; int handle; uint8_t ttl; } g_ping[16];
+static int g_ping_n;
+static int record_ping(int h, uint8_t ttl, const struct sockaddr *d, const uint8_t *pkt, uint32_t len)
+{
+    if (len != PS_TR_PING_LEN || pkt[0] != 8 || pkt[4] != 0x53 || pkt[5] != 0x50) return 0;
+    if (g_ping_n < 16) {
+        g_ping[g_ping_n].handle = h; g_ping[g_ping_n].ttl = ttl;
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)d)->sin_addr, g_ping[g_ping_n].dst, 64);
+    }
+    g_ping_n++;
+    return 1;
+}
+static uint32_t mk_ping_reply(uint8_t *pkt, const char *from, uint8_t ttl)
+{
+    memset(pkt, 0, 36);
+    pkt[0] = 0x45; pkt[3] = 36; pkt[8] = ttl; pkt[9] = 1;
+    inet_pton(AF_INET, from, pkt + 12);
+    pkt[24] = 0x53; pkt[25] = 0x50;
+    return 36;
+}
+static int count_chan(const char *channel);
+static int chan_index(const char *channel);
+
 static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
                          const uint8_t *pkt, uint32_t len)
 {
     (void)c; (void)h;
+    if (record_ping(h, ttl, d, pkt, len)) return 0;
     /* v4 probes carry an IP header (IP_HDRINCL); v6 probes start at UDP. */
     const uint8_t *udp = (d->sa_family == AF_INET6) ? pkt : pkt + 20;
     if ((uint32_t)(udp - pkt) + 8 <= len && g_sent_n < USENT_MAX) {
@@ -322,6 +347,8 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     c->send_raw = fake_send_raw;
     c->publish  = fake_publish;
     g_pub_n = g_next_handle = g_sent_n = 0;
+    g_ping_n = 0;
+    ps_tr_ping_reset();
     setenv("PS_TRACEROUTE_RDNS", "off", 1);
     g_now = ps_platform_now_usec();
     ps_tr_set_clock(fake_clock);
@@ -672,6 +699,66 @@ static void test_udp_hop_metadata(void)
     udp_tr_shutdown(&ctx);
 }
 
+static int count_chan(const char *channel)
+{ int n = 0; for (int i = 0; i < g_pub_n; i++) if (strcmp(g_pub[i].channel, channel) == 0) n++; return n; }
+static int chan_index(const char *channel)
+{ for (int i = 0; i < g_pub_n; i++) if (strcmp(g_pub[i].channel, channel) == 0) return i; return -1; }
+
+static void udp_ping_trace(int hop_ping)
+{
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    udp_tr_init(&ctx);
+    struct udp_tr_state *st = ctx.userdata;
+    struct ps_job r = ujobreq("UP", "192.0.2.95");
+    r.hop_ping = hop_ping;
+    udp_tr_on_job(&ctx, &r);
+    advance(&ctx, 300);
+    struct udp_trace_job *j = ujob(st, "UP");
+    const uint16_t sport = j->src_port;
+    uint8_t pkt[256];
+    uint32_t n = make_reply_v4_len(pkt, "10.9.5.1", "192.0.2.95", ICMP_TYPE_TIME_EXCEEDED, 0, sport, UDP_TR_DST_PORT, udp_tr_len(1, 0));
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    n = make_reply_v4_len(pkt, "10.9.5.2", "192.0.2.95", ICMP_TYPE_TIME_EXCEEDED, 0, sport, UDP_TR_DST_PORT, udp_tr_len(2, 0));
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    advance(&ctx, 60);
+    if (hop_ping) {
+        CHECK(g_ping_n == 2 && strcmp(g_ping[0].dst, "10.9.5.1") == 0 && strcmp(g_ping[1].dst, "10.9.5.2") == 0,
+              "udp ping: one echo request to each responding hop");
+        CHECK(g_ping[0].handle == st->recv_sock4 && g_ping[0].ttl == 64, "udp ping: on the ICMP socket, TTL 64");
+    } else {
+        CHECK(g_ping_n == 0, "udp hop_ping off: no echo requests");
+    }
+    n = make_reply_v4_len(pkt, "192.0.2.95", "192.0.2.95", ICMP_TYPE_DEST_UNREACHABLE, 3, sport, UDP_TR_DST_PORT, udp_tr_len(3, 0));
+    udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+    advance(&ctx, 20);
+    CHECK(count_chan("traceroute.complete") == 1, "udp ping: trace completed");
+    if (hop_ping) {
+        CHECK(count_chan("traceroute.analysis") == 0, "udp analysis: not before the pings settle");
+        const int hops = count_chan("traceroute.hop");
+        n = mk_ping_reply(pkt, "10.9.5.1", 250); udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+        n = mk_ping_reply(pkt, "10.9.5.2", 249); udp_tr_on_response(&ctx, pkt, n, 0, st->recv_sock4);
+        advance(&ctx, 20);
+        CHECK(count_chan("traceroute.hop") == hops, "udp ping: replies produce no hop frames");
+    }
+    CHECK(count_chan("traceroute.analysis") == 1 && chan_index("traceroute.complete") < chan_index("traceroute.analysis"),
+          "udp analysis: one frame, after traceroute.complete");
+    const char *f = upub_find("traceroute.analysis", "\"job_id\":\"UP\"");
+    if (hop_ping)
+        CHECK(f && strstr(f, "{\"address\":\"10.9.5.1\",\"hop_numbers\":[1],\"replied\":true,\"ttl\":250,") &&
+              strstr(f, "{\"address\":\"10.9.5.2\",\"hop_numbers\":[2],\"replied\":true,\"ttl\":249,"), "udp analysis: ping results");
+    else
+        CHECK(f && strstr(f, "\"pings\":[]") != NULL, "udp hop_ping off: pings is empty");
+    advance(&ctx, 4000);
+    CHECK(count_chan("traceroute.analysis") == 1, "udp analysis: exactly one");
+    udp_tr_shutdown(&ctx);
+}
+static void test_udp_hop_pings(void)
+{
+    printf("test_udp_hop_pings:\n");
+    udp_ping_trace(1);
+    udp_ping_trace(0);
+}
+
 int main(void)
 {
     printf("=== test_udp_traceroute ===\n");
@@ -688,6 +775,7 @@ int main(void)
     test_udp_dead_gap();
     test_udp_length_identifies_probe();
     test_udp_hop_metadata();
+    test_udp_hop_pings();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

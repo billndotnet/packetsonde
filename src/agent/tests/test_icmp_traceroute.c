@@ -52,7 +52,7 @@ static int g_next_handle;
 static int fake_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t proto)
 { (void)c; (void)af; (void)proto; return g_next_handle++; }
 #define FAKE_MAX_SENT 1024
-static struct { uint8_t ttl; uint16_t seq; } g_sent[FAKE_MAX_SENT];
+static struct { uint8_t ttl; uint16_t seq; uint16_t id; uint8_t type; char dst[64]; } g_sent[FAKE_MAX_SENT];
 static int g_sent_n;
 static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
                          const uint8_t *pkt, uint32_t len)
@@ -62,6 +62,13 @@ static int fake_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct so
         uint16_t s; memcpy(&s, pkt + 6, 2);
         g_sent[g_sent_n].ttl = ttl;
         g_sent[g_sent_n].seq = ntohs(s);
+        g_sent[g_sent_n].id   = (uint16_t)((pkt[4] << 8) | pkt[5]);
+        g_sent[g_sent_n].type = pkt[0];
+        g_sent[g_sent_n].dst[0] = '\0';
+        if (d && d->sa_family == AF_INET)
+            inet_ntop(AF_INET, &((const struct sockaddr_in *)d)->sin_addr, g_sent[g_sent_n].dst, 64);
+        else if (d && d->sa_family == AF_INET6)
+            inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)d)->sin6_addr, g_sent[g_sent_n].dst, 64);
         g_sent_n++;
     }
     return 0;
@@ -111,6 +118,7 @@ static void fake_ctx_init(ps_module_ctx_t *c)
     g_now = ps_platform_now_usec();
     ps_tr_set_clock(fake_clock);
     ps_tr_pace_reset();
+    ps_tr_ping_reset();
     setenv("PS_TRACEROUTE_RDNS", "off", 1);   /* no DNS in unit tests */
 }
 
@@ -1113,6 +1121,116 @@ static void test_hop_frame_meta_overflow_fallback(void)
     tr_shutdown(&ctx);
 }
 
+/* ---- hop pings and traceroute.analysis -------------------------------- */
+
+static int pings_sent_to(const char *dst)
+{
+    int n = 0;
+    for (int i = 0; i < g_sent_n; i++)
+        if (g_sent[i].id == PS_TR_PING_ICMP_ID && (!dst || strcmp(g_sent[i].dst, dst) == 0)) n++;
+    return n;
+}
+static int pub_index(const char *channel)
+{
+    for (int i = 0; i < g_pub_n; i++) if (strcmp(g_pub[i].channel, channel) == 0) return i;
+    return -1;
+}
+
+static void test_hop_pings_and_analysis(void)
+{
+    printf("test_hop_pings_and_analysis:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("P", "192.0.2.80", "icmp");
+    r.hop_ping = 1;
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    struct trace_job *j = job_by_id(st, "P");
+    const uint16_t id = j->probe_id;
+    uint8_t pkt[256];
+    CHECK(pings_sent_to(NULL) == 0, "ping: none before a hop answers");
+
+    uint32_t n = make_te_v4(pkt, "10.0.4.1", "192.0.2.80", ICMP_TYPE_TIME_EXCEEDED, 0, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    n = make_te_v4(pkt, "10.0.4.2", "192.0.2.80", ICMP_TYPE_TIME_EXCEEDED, 0, id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 60);
+    CHECK(pings_sent_to("10.0.4.1") == 1 && pings_sent_to("10.0.4.2") == 1 && pings_sent_to(NULL) == 2,
+          "ping: one echo request with id 0x5350 to each responding hop");
+    int ok = 1;
+    for (int i = 0; i < g_sent_n; i++)
+        if (g_sent[i].id == PS_TR_PING_ICMP_ID && (g_sent[i].type != 8 || g_sent[i].ttl != 64)) ok = 0;
+    CHECK(ok, "ping: ICMP echo request sent with TTL 64");
+
+    n = make_echo_v4(pkt, "192.0.2.80", id, 3);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 20);
+    CHECK(count_pub("traceroute.complete", NULL) == 1, "ping: trace completed");
+    CHECK(pings_sent_to("192.0.2.80") == 0, "ping: the destination is not pinged");
+    CHECK(count_pub("traceroute.analysis", NULL) == 0, "analysis: not before the pings settle");
+
+    const int hops_before = count_pub("traceroute.hop", NULL);
+    n = make_echo_v4(pkt, "10.0.4.1", PS_TR_PING_ICMP_ID, 1); pkt[8] = 253;
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    n = make_echo_v4(pkt, "10.0.4.2", PS_TR_PING_ICMP_ID, 1); pkt[8] = 62;
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 20);
+    CHECK(count_pub("traceroute.hop", NULL) == hops_before, "ping: replies produce no hop frames");
+    CHECK(count_pub("traceroute.analysis", NULL) == 1, "analysis: published once the pings are answered");
+    CHECK(pub_index("traceroute.complete") >= 0 && pub_index("traceroute.complete") < pub_index("traceroute.analysis"),
+          "analysis: after traceroute.complete");
+    const char *f = pub_find("traceroute.analysis", "\"job_id\":\"P\"");
+    CHECK(f && strstr(f, "\"destination\":\"192.0.2.80\",\"dest_ip\":\"192.0.2.80\"") != NULL, "analysis: identity keys");
+    CHECK(f && strstr(f, "{\"address\":\"10.0.4.1\",\"hop_numbers\":[1],\"replied\":true,\"ttl\":253,\"init_ttl\":255,\"return_hops\":2,") != NULL,
+          "analysis: hop 1 ping result");
+    CHECK(f && strstr(f, "{\"address\":\"10.0.4.2\",\"hop_numbers\":[2],\"replied\":true,\"ttl\":62,\"init_ttl\":64,\"return_hops\":2,") != NULL,
+          "analysis: hop 2 ping result");
+    CHECK(f && strstr(f, "\"mpls_segments\":[") != NULL, "analysis: mpls_segments present");
+    advance(&ctx, 4000);
+    CHECK(count_pub("traceroute.analysis", NULL) == 1, "analysis: exactly one");
+    tr_shutdown(&ctx);
+}
+
+static void test_hop_ping_off(void)
+{
+    printf("test_hop_ping_off:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    struct ps_job r = make_job("Q", "192.0.2.81", "icmp");
+    r.hop_ping = 0;
+    tr_on_job(&ctx, &r);
+    advance(&ctx, 200);
+    struct trace_job *j = job_by_id(st, "Q");
+    const uint16_t id = j->probe_id;
+    uint8_t pkt[256];
+    uint32_t n = make_te_v4(pkt, "10.0.4.1", "192.0.2.81", ICMP_TYPE_TIME_EXCEEDED, 0, id, 1);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 100);
+    n = make_echo_v4(pkt, "192.0.2.81", id, 2);
+    tr_on_response(&ctx, pkt, n, 0, st->sock4);
+    advance(&ctx, 20);
+    CHECK(pings_sent_to(NULL) == 0, "hop_ping off: no echo requests");
+    CHECK(count_pub("traceroute.complete", NULL) == 1 && count_pub("traceroute.analysis", NULL) == 1,
+          "hop_ping off: analysis published right after complete");
+    const char *f = pub_find("traceroute.analysis", "\"job_id\":\"Q\"");
+    CHECK(f && strstr(f, "\"pings\":[]") != NULL, "hop_ping off: pings is empty");
+    tr_shutdown(&ctx);
+}
+
+/* A trace's own id is never the hop-ping id, or ping replies would be taken for probe replies. */
+static void test_probe_id_avoids_ping_id(void)
+{
+    printf("test_probe_id_avoids_ping_id:\n");
+    ps_module_ctx_t ctx; fake_ctx_init(&ctx);
+    tr_init(&ctx);
+    struct icmp_tr_state *st = ctx.userdata;
+    CHECK(icmp_unique_id(st, NULL, PS_TR_PING_ICMP_ID) != PS_TR_PING_ICMP_ID, "id allocation skips 0x5350");
+    CHECK(icmp_unique_id(st, NULL, 0x1234) == 0x1234, "other ids are unaffected");
+    tr_shutdown(&ctx);
+}
+
 int main(void)
 {
     printf("=== test_icmp_traceroute ===\n");
@@ -1139,6 +1257,9 @@ int main(void)
     test_timeout_follows_path_rtt();
     test_hop_frame_metadata();
     test_hop_frame_meta_overflow_fallback();
+    test_hop_pings_and_analysis();
+    test_hop_ping_off();
+    test_probe_id_avoids_ping_id();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

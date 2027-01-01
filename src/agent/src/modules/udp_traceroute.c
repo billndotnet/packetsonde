@@ -39,6 +39,7 @@
 #include "log.h"
 #include "platform/platform.h"
 #include "trace_engine.h"
+#include "trace_analysis.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -575,10 +576,28 @@ static void udp_tr_publish_complete_op(struct ps_tr *t, int reached, int hop_cou
     udp_publish_complete(job->ctx, job, reached, hop_count, reason);
 }
 
+/* Engine op: one echo ping to a hop that answered, on our ICMP socket. */
+static uint64_t udp_tr_send_ping(struct ps_tr *t, const char *addr, uint64_t now)
+{
+    (void)now;
+    struct udp_trace_job *job = (struct udp_trace_job *)t->owner;
+    struct udp_tr_state *st = (struct udp_tr_state *)job->ctx->userdata;
+    return ps_trace_ping_send(job->ctx, job->af == AF_INET ? st->recv_sock4 : st->recv_sock6, job->af, addr);
+}
+
+/* Engine op: ping results and MPLS segments, after the trace ended. */
+static void udp_tr_publish_analysis(struct ps_tr *t)
+{
+    struct udp_trace_job *job = (struct udp_trace_job *)t->owner;
+    ps_trace_analysis_publish(job->ctx, t, job->job_id, job->destination, job->dest_addr_str);
+}
+
 static const struct ps_tr_ops udp_tr_ops = {
     .send             = udp_tr_send,
     .publish_hop      = udp_tr_publish_hop_op,
     .publish_complete = udp_tr_publish_complete_op,
+    .send_ping        = udp_tr_send_ping,
+    .publish_analysis = udp_tr_publish_analysis,
 };
 
 /* A finished trace stops being `active` but keeps its slot (`lingering`)
@@ -731,6 +750,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     ps_tr_start(&tj->tr, &udp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
+    ps_tr_set_hop_ping(&tj->tr, job->hop_ping);
     udp_tr_reap(tj, ps_tr_now());
     return 0;
 }
@@ -746,6 +766,9 @@ static void udp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
     if (socket_id == st->recv_sock4)      resp_af = AF_INET;
     else if (socket_id == st->recv_sock6) resp_af = AF_INET6;
     else return;
+
+    /* An answer to a hop ping belongs to the ping cache, not to a trace. */
+    if (ps_trace_ping_on_packet(resp_af, pkt, len, ts_usec ? ts_usec : ps_tr_now())) return;
 
     struct udp_parse_result pr;
     if (resp_af == AF_INET) {

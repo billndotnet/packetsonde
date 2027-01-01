@@ -41,6 +41,7 @@
 #include "log.h"
 #include "platform/platform.h"
 #include "trace_engine.h"
+#include "trace_analysis.h"
 #include "priv_protocol.h"   /* ps_priv_wall_to_mono */
 #include "tcp_reply_capture.h"
 
@@ -589,10 +590,28 @@ static void tcp_tr_publish_complete_op(struct ps_tr *t, int reached, int hop_cou
     tcp_publish_complete(job->ctx, job, reached, hop_count, reason);
 }
 
+/* Engine op: one echo ping to a hop that answered, on our ICMP socket. */
+static uint64_t tcp_tr_send_ping(struct ps_tr *t, const char *addr, uint64_t now)
+{
+    (void)now;
+    struct tcp_trace_job *job = (struct tcp_trace_job *)t->owner;
+    struct tcp_tr_state *st = (struct tcp_tr_state *)job->ctx->userdata;
+    return ps_trace_ping_send(job->ctx, job->af == AF_INET ? st->icmp_sock4 : st->icmp_sock6, job->af, addr);
+}
+
+/* Engine op: ping results and MPLS segments, after the trace ended. */
+static void tcp_tr_publish_analysis(struct ps_tr *t)
+{
+    struct tcp_trace_job *job = (struct tcp_trace_job *)t->owner;
+    ps_trace_analysis_publish(job->ctx, t, job->job_id, job->destination, job->dest_addr_str);
+}
+
 static const struct ps_tr_ops tcp_tr_ops = {
     .send             = tcp_tr_send,
     .publish_hop      = tcp_tr_publish_hop_op,
     .publish_complete = tcp_tr_publish_complete_op,
+    .send_ping        = tcp_tr_send_ping,
+    .publish_analysis = tcp_tr_publish_analysis,
 };
 
 static void tcp_tr_reap(struct tcp_trace_job *tj, uint64_t now)
@@ -754,6 +773,7 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     ps_tr_start(&tj->tr, &tcp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
+    ps_tr_set_hop_ping(&tj->tr, job->hop_ping);
     tcp_tr_reap(tj, ps_tr_now());
     return 0;
 }
@@ -815,6 +835,9 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
     if (!st) return;
     const uint64_t now = ps_tr_now();
     const uint64_t rx  = ts_usec ? ts_usec : now;
+    /* An answer to a hop ping belongs to the ping cache, not to a trace. */
+    if (socket_id == st->icmp_sock4 && ps_trace_ping_on_packet(AF_INET, pkt, len, rx)) return;
+    if (socket_id == st->icmp_sock6 && st->icmp_sock6 >= 0) { (void)ps_trace_ping_on_packet(AF_INET6, pkt, len, rx); return; }
     if (socket_id == st->icmp_sock4)     tcp_tr_handle_reply(st, pkt, len, 0, rx, now);
     else if (socket_id == st->tcp_sock4) tcp_tr_handle_reply(st, pkt, len, 1, rx, now);
 }

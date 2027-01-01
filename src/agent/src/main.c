@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 
+#include "trace_analysis.h"
 #include "build_config.h"
 #include "log.h"
 #include "config.h"
@@ -453,6 +454,9 @@ static void on_ipc_frame(int client_fd, const char *channel,
             if (sscanf(p, "\"hop_wait_ms\" : %d", &v) != 1) sscanf(p, "\"hop_wait_ms\":%d", &v);
             job.hop_wait_ms = v > 0 ? v : 0;
         }
+
+        /* Optional: "hop_ping":false turns the per-hop echo pings off. */
+        job.hop_ping = ps_trace_request_hop_ping(payload);
 
         if ((p = strstr(payload, "\"tcp_port\"")) != NULL) {
             sscanf(p, "\"tcp_port\" : %d", &job.tcp_port);

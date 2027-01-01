@@ -96,6 +96,13 @@ void ps_json_array_double(struct ps_json *j, double val)
     emit_str(j, num); j->needs_comma = 1;
 }
 
+void ps_json_array_int(struct ps_json *j, int64_t val)
+{
+    maybe_comma(j);
+    char num[32]; snprintf(num, sizeof(num), "%lld", (long long)val);
+    emit_str(j, num); j->needs_comma = 1;
+}
+
 int ps_json_finish(struct ps_json *j)
 {
     if (j->error || j->len >= j->cap) return -1;
