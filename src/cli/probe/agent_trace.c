@@ -70,7 +70,7 @@ int ps_at_request_json(const struct ps_at_request *req, const char *job_id, char
 struct ps_at_collector {
     char   job_id[64];
     int    is_dublin;
-    int    complete, finished;
+    int    complete, finished, frames;
     struct ps_at_hop *hops;
     int    n_hops, cap_hops;
     char  *complete_json, *analysis_json, *paths_json;
@@ -86,6 +86,7 @@ struct ps_at_collector *ps_at_collector_new(const char *job_id, int is_dublin)
 }
 
 int ps_at_collector_complete_seen(const struct ps_at_collector *c) { return c ? c->complete : 0; }
+int ps_at_collector_frames(const struct ps_at_collector *c) { return c ? c->frames : 0; }
 
 static void keep(char **slot, const char *payload)
 {
@@ -133,6 +134,7 @@ int ps_at_collector_feed(struct ps_at_collector *c, const char *channel, const c
     char id[sizeof(c->job_id)];
     if (ps_jscan_key_str(payload, "job_id", id, sizeof(id)) < 0 || strcmp(id, c->job_id) != 0) return c->finished;
 
+    c->frames++;
     if (is_hop) {
         on_hop(c, payload);
     } else if (is_paths) {
@@ -253,9 +255,12 @@ int ps_agent_trace_run(const char *socket_path, const struct ps_at_request *req,
 
     char channel[AT_CHAN_SZ];
     long deadline = now_ms() + (req->timeout_ms > 0 ? req->timeout_ms : 120000);
+    /* An agent that takes the request and cannot run it says nothing at all. */
+    const long first_by = now_ms() + (req->first_frame_ms > 0 ? req->first_frame_ms : 20000);
     int finished = 0, grace_set = 0;
     while (!finished) {
-        const long left = deadline - now_ms();
+        long left = deadline - now_ms();
+        if (ps_at_collector_frames(c) == 0 && first_by - now_ms() < left) left = first_by - now_ms();
         if (left <= 0) break;
         struct pollfd pfd = { .fd = conn.fd, .events = POLLIN };
         const int pr = poll(&pfd, 1, left < 250 ? (int)left : 250);

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -53,6 +54,7 @@ static pid_t fake_agent(int mode)
         ps_ipc_send(&c, "traceroute.analysis", f);
         usleep(200 * 1000);
     }
+    if (mode == 2) usleep(3000 * 1000);          /* took the request, says nothing */
     if (c.fd >= 0) close(c.fd);
     _exit(0);
 }
@@ -188,6 +190,17 @@ int main(void)
     CHECK(ms_now() - t0 < 2000, "run: and it is noticed at once, not at the timeout");
     ps_agent_trace_free(&r);
     waitpid(pid, NULL, 0); unlink(g_sock);
+
+    /* An agent that accepts the request and never answers (job table full, a
+     * method it does not have): give up after the first-frame wait. */
+    pid = fake_agent(2);
+    live.first_frame_ms = 400;
+    t0 = ms_now();
+    rc = ps_agent_trace_run(g_sock, &live, &r);
+    CHECK(rc == -3 && r.n_hops == 0, "run: a silent agent is -3");
+    CHECK(ms_now() - t0 >= 350 && ms_now() - t0 < 2000, "run: after the first-frame wait, not the whole timeout");
+    ps_agent_trace_free(&r);
+    kill(pid, SIGKILL); waitpid(pid, NULL, 0); unlink(g_sock);
 
     printf("%d/%d checks passed\n", passed, run);
     return passed == run ? 0 : 1;

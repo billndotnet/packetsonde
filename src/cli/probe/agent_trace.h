@@ -23,6 +23,7 @@ struct ps_at_request {
     int hop_ping;              /* 1 default, 0 = send "hop_ping":false */
     int af;                    /* 4 | 6; 0 = 6 when the destination is an IPv6 literal, else the agent's default */
     int timeout_ms;            /* overall; 0 = 120000 */
+    int first_frame_ms;        /* give up if the agent sends nothing for the job this long; 0 = 20000 */
 };
 
 struct ps_at_hop { int ttl; int flow_id; char *json; };   /* json: the final traceroute.hop payload */
@@ -53,6 +54,7 @@ struct ps_at_collector;
 struct ps_at_collector *ps_at_collector_new(const char *job_id, int is_dublin);
 int  ps_at_collector_feed(struct ps_at_collector *c, const char *channel, const char *payload); /* 1 = finished */
 int  ps_at_collector_complete_seen(const struct ps_at_collector *c);
+int  ps_at_collector_frames(const struct ps_at_collector *c);   /* frames taken for this job */
 void ps_at_collector_take(struct ps_at_collector *c, struct ps_at_result *out);   /* also frees c */
 
 #endif /* PS_AGENT_TRACE_H */

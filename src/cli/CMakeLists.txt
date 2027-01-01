@@ -311,6 +311,16 @@ if(BUILD_TESTING)
         SKIP_RETURN_CODE 77
         TIMEOUT 60 ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
 
+    # Stand-in agent that replays recorded traceroute frames (driver only).
+    add_executable(fake_trace_agent tests/fake_trace_agent.c)
+    target_link_libraries(fake_trace_agent PRIVATE packetsonde_lib)
+
+    add_test(NAME test_probe_traceroute_agent
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_probe_traceroute_agent.sh)
+    set_tests_properties(test_probe_traceroute_agent PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120 ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
+
     add_test(NAME test_traceroute_argorder
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_traceroute_argorder.sh)
     set_tests_properties(test_traceroute_argorder PROPERTIES
