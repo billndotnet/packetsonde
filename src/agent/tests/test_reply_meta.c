@@ -91,7 +91,7 @@ static uint32_t mk_v4_tcp(uint8_t *p, uint8_t flags, uint16_t window,
 /* ---- truncation harness: every test packet is also parsed at every
  * shorter length, from an exactly-sized heap block (ASan sees overreads). */
 
-#define MAX_SAVED 32
+#define MAX_SAVED 48
 static struct { int af; uint8_t pkt[512]; uint32_t len; } g_saved[MAX_SAVED];
 static int g_saved_n;
 
@@ -247,6 +247,234 @@ static void test_tcp(void)
     CHECK((m.have & PS_RM_TCP) && m.tcp_mss == 0, "zero-length option stops the walk");
 }
 
+/* ---- ICMP extensions (RFC 4884 / 4950 / 5837) ------------------------ */
+
+static uint16_t inet_cksum(const uint8_t *p, uint32_t len)
+{
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i + 1 < len; i += 2) sum += (uint32_t)((p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (uint32_t)(p[len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+enum { CK_VALID, CK_ZERO, CK_BAD };
+
+/* Extension structure: 4-byte header (version 2) + objects. Returns length. */
+static uint32_t mk_ext(uint8_t *e, const uint8_t *objs, uint32_t objs_len, int ck)
+{
+    e[0] = 0x20; e[1] = 0; e[2] = 0; e[3] = 0;
+    memcpy(e + 4, objs, objs_len);
+    const uint32_t n = 4 + objs_len;
+    if (ck != CK_ZERO) {
+        uint16_t c = inet_cksum(e, n);
+        if (c == 0) c = 0xffff;
+        if (ck == CK_BAD) c = (uint16_t)(c + 1);
+        put16(e + 2, c);
+    }
+    return n;
+}
+
+static uint32_t obj_mpls(uint8_t *o, const uint32_t (*lse)[4], int n)
+{
+    put16(o, (uint16_t)(4 + 4 * n)); o[2] = 1; o[3] = 1;
+    for (int i = 0; i < n; i++)
+        put32(o + 4 + 4 * i, (lse[i][0] << 12) | (lse[i][1] << 9) | (lse[i][2] << 8) | lse[i][3]);
+    return (uint32_t)(4 + 4 * n);
+}
+
+/* IPv4 time-exceeded with the quote padded to `quote_bytes`, the RFC 4884
+ * length field set to `len_words`, then `ext` appended. */
+static uint32_t mk_v4_te_ext(uint8_t *p, uint32_t quote_bytes, uint8_t len_words,
+                             const uint8_t *ext, uint32_t ext_len)
+{
+    uint32_t n = mk_v4_err(p, 11, 0, 247, 4411, 1, 0, 60, "198.51.100.2", "203.0.113.5");
+    memset(p + n, 0, quote_bytes - 28);
+    n += quote_bytes - 28;
+    p[20 + 5] = len_words;
+    if (ext_len) memcpy(p + n, ext, ext_len);
+    return n + ext_len;
+}
+
+static uint32_t mk_v6_te_ext(uint8_t *p, const uint8_t *ext, uint32_t ext_len)
+{
+    uint32_t n = mk_v6_err(p, 3, 58, 1);
+    memset(p + n, 0, 128 - 48);
+    n += 128 - 48;
+    p[40 + 4] = 16;                       /* 16 x 8 bytes of quote */
+    memcpy(p + n, ext, ext_len);
+    return n + ext_len;
+}
+
+static void test_mpls(void)
+{
+    printf("test_mpls\n");
+    uint8_t p[512], o[128], e[160];
+    struct ps_reply_meta m;
+
+    const uint32_t one[1][4] = { { 24015, 0, 1, 1 } };
+    uint32_t en = mk_ext(e, o, obj_mpls(o, one, 1), CK_VALID);
+    uint32_t n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK((m.have & PS_RM_MPLS) && m.n_labels == 1, "compliant: one label");
+    CHECK(m.labels[0].label == 24015 && m.labels[0].tc == 0 && m.labels[0].s == 1 && m.labels[0].ttl == 1,
+          "label 24015 tc 0 s 1 ttl 1");
+    CHECK(m.q_bytes == 128, "quote length from the RFC 4884 field");
+    CHECK((m.have & PS_RM_OUTER) && m.reply_ttl == 247 && m.q_ttl == 1, "outer and quote still parsed");
+
+    const uint32_t two[2][4] = { { 16001, 0, 0, 253 }, { 24, 0, 1, 253 } };
+    en = mk_ext(e, o, obj_mpls(o, two, 2), CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.n_labels == 2 && m.labels[0].label == 16001 && m.labels[0].s == 0 && m.labels[0].ttl == 253 &&
+          m.labels[1].label == 24 && m.labels[1].s == 1 && m.labels[1].ttl == 253, "two-entry stack");
+
+    uint32_t twelve[12][4];
+    for (int i = 0; i < 12; i++) { twelve[i][0] = 100 + (uint32_t)i; twelve[i][1] = 0; twelve[i][2] = (i == 11); twelve[i][3] = 1; }
+    en = mk_ext(e, o, obj_mpls(o, (const uint32_t (*)[4])twelve, 12), CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.n_labels == PS_RM_MAX_LABELS && m.labels[7].label == 107, "stack capped at 8 entries");
+
+    /* Legacy: no length field, extension at the fixed offset 128. */
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_VALID);
+    n = mk_v4_te_ext(p, 128, 0, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.n_labels == 1 && m.labels[0].label == 24015, "legacy offset 128: label found");
+
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_ZERO);
+    n = mk_v4_te_ext(p, 128, 0, e, en);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(!(m.have & PS_RM_MPLS), "legacy with zero checksum: rejected");
+
+    n = mk_v4_te_ext(p, 228, 0, NULL, 0);                 /* 200 bytes of zero padding */
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(!(m.have & (PS_RM_MPLS | PS_RM_EXT | PS_RM_IFACE)), "zero padding after the quote: no extensions");
+    CHECK(m.have & PS_RM_QUOTE, "zero padding: quote still parsed");
+
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_BAD);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(!(m.have & PS_RM_MPLS), "compliant with a bad checksum: rejected");
+
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_ZERO);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.n_labels == 1, "compliant with a zero checksum: accepted");
+
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_VALID);
+    e[0] = 0x10;                                            /* version 1 */
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(!(m.have & PS_RM_MPLS), "extension version 1: rejected");
+
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_VALID);
+    n = mk_v4_te_ext(p, 128, 200, e, en);                   /* length field points past the packet */
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(!(m.have & PS_RM_MPLS), "length field past the end: no extension");
+
+    en = mk_ext(e, o, obj_mpls(o, one, 1), CK_VALID);
+    n = mk_v6_te_ext(p, e, en);
+    save_pkt(AF_INET6, p, n);
+    ps_reply_meta_parse(AF_INET6, p, n, NULL, &m);
+    CHECK(m.n_labels == 1 && m.labels[0].label == 24015, "ICMPv6: label found (length in 8-byte units)");
+}
+
+static void test_iface_and_others(void)
+{
+    printf("test_iface_and_others\n");
+    uint8_t p[512], o[200], e[220];
+    struct ps_reply_meta m;
+
+    /* Class 2: role incoming (0), ifIndex + IPv4 address + name + MTU. */
+    uint32_t k = 4;
+    o[2] = 2; o[3] = 0x0f;
+    put32(o + k, 12); k += 4;                                   /* ifIndex */
+    put16(o + k, 1); put16(o + k + 2, 0); put_ip4(o + k + 4, "10.0.0.1"); k += 8;
+    memset(o + k, 0, 12); o[k] = 12; memcpy(o + k + 1, "xe-0/0/1", 8); k += 12;   /* name, padded to 4 */
+    put32(o + k, 9192); k += 4;                                 /* MTU */
+    put16(o, (uint16_t)k);
+    const uint32_t iface_len = k;
+
+    uint32_t en = mk_ext(e, o, iface_len, CK_VALID);
+    uint32_t n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.have & PS_RM_IFACE, "interface info present");
+    CHECK(m.if_role == 0 && m.if_has_index && m.if_index == 12, "role incoming, ifIndex 12");
+    CHECK(strcmp(m.if_addr, "10.0.0.1") == 0, "interface address");
+    CHECK(strcmp(m.if_name, "xe-0/0/1") == 0, "interface name");
+    CHECK(m.if_has_mtu && m.if_mtu == 9192, "interface mtu");
+
+    /* MPLS + interface info in one message. */
+    const uint32_t one[1][4] = { { 24015, 0, 1, 1 } };
+    uint8_t both[220];
+    uint32_t bl = obj_mpls(both, one, 1);
+    memcpy(both + bl, o, iface_len); bl += iface_len;
+    en = mk_ext(e, both, bl, CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK((m.have & PS_RM_MPLS) && (m.have & PS_RM_IFACE) && m.n_labels == 1 && m.if_index == 12,
+          "label stack and interface info together");
+
+    /* Interface name with control bytes: only printable ASCII is kept. */
+    uint8_t o2[32];
+    o2[2] = 2; o2[3] = 0x82;                                    /* role outgoing, name only */
+    memset(o2 + 4, 0, 8); o2[4] = 8; memcpy(o2 + 5, "ge\"\x01\n0", 6);
+    put16(o2, 12);
+    en = mk_ext(e, o2, 12, CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK((m.have & PS_RM_IFACE) && m.if_role == 2 && strcmp(m.if_name, "ge0") == 0,
+          "name keeps printable, JSON-safe characters only");
+
+    /* Unknown class is kept raw. */
+    uint8_t o3[16] = { 0, 10, 9, 1,  0xde, 0xad, 0xbe, 0xef, 0x01, 0x02 };
+    en = mk_ext(e, o3, 10, CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK((m.have & PS_RM_EXT) && m.n_ext == 1, "unknown class kept");
+    CHECK(m.ext[0].cls == 9 && m.ext[0].ctype == 1 && m.ext[0].len == 10 && m.ext[0].data_len == 6 &&
+          m.ext[0].data[0] == 0xde && m.ext[0].data[5] == 0x02, "class, c-type and payload bytes");
+
+    /* Second object with a length below 4: first kept, walk stops. */
+    uint8_t o4[32];
+    uint32_t l4 = obj_mpls(o4, one, 1);
+    o4[l4] = 0; o4[l4 + 1] = 2; o4[l4 + 2] = 9; o4[l4 + 3] = 1; l4 += 4;
+    memcpy(o4 + l4, o3, 10); l4 += 10;
+    en = mk_ext(e, o4, l4, CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.n_labels == 1 && m.n_ext == 0, "short object length: earlier objects kept, walk stops");
+
+    /* Object length past the end of the packet. */
+    uint8_t o5[16] = { 0, 200, 1, 1,  0, 0, 0x10, 0x01 };
+    en = mk_ext(e, o5, 8, CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(!(m.have & PS_RM_MPLS), "object longer than the packet: ignored");
+
+    /* More unknown objects than fit. */
+    uint8_t many[80]; uint32_t ml = 0;
+    for (int i = 0; i < 6; i++) { many[ml] = 0; many[ml + 1] = 8; many[ml + 2] = (uint8_t)(20 + i); many[ml + 3] = 0;
+                                  memset(many + ml + 4, i, 4); ml += 8; }
+    en = mk_ext(e, many, ml, CK_VALID);
+    n = mk_v4_te_ext(p, 128, 32, e, en);
+    save_pkt(AF_INET, p, n);
+    ps_reply_meta_parse(AF_INET, p, n, NULL, &m);
+    CHECK(m.n_ext == PS_RM_MAX_EXT && m.ext[3].cls == 23, "unknown objects capped at 4");
+}
+
 static void test_garbage(void)
 {
     printf("test_garbage\n");
@@ -267,6 +495,8 @@ int main(void)
     test_v6_te();
     test_frag_needed();
     test_tcp();
+    test_mpls();
+    test_iface_and_others();
     test_garbage();
     test_truncation();
 

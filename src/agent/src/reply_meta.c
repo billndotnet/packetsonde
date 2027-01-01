@@ -79,6 +79,133 @@ static void parse_tcp(const uint8_t *t, uint32_t len, struct ps_reply_meta *m)
     }
 }
 
+/* ---- ICMP extension structure (RFC 4884) ----------------------------- */
+
+static uint32_t rd32(const uint8_t *p) { return ((uint32_t)rd16(p) << 16) | rd16(p + 2); }
+
+/* Internet checksum of the whole structure, checksum field included:
+ * 0 when it verifies. */
+static uint16_t cksum_fold(const uint8_t *p, uint32_t len)
+{
+    uint32_t sum = 0;
+    uint32_t i = 0;
+    for (; i + 1 < len; i += 2) sum += (uint32_t)((p[i] << 8) | p[i + 1]);
+    if (len & 1) sum += (uint32_t)(p[len - 1] << 8);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+/* Class 1, c-type 1: MPLS label stack (RFC 4950). */
+static void ext_mpls(const uint8_t *d, uint32_t len, struct ps_reply_meta *m)
+{
+    if (m->have & PS_RM_MPLS) return;               /* first stack wins */
+    uint8_t n = 0;
+    for (uint32_t i = 0; i + 4 <= len && n < PS_RM_MAX_LABELS; i += 4, n++) {
+        const uint32_t lse = rd32(d + i);
+        m->labels[n].label = lse >> 12;
+        m->labels[n].tc    = (uint8_t)((lse >> 9) & 0x7);
+        m->labels[n].s     = (uint8_t)((lse >> 8) & 0x1);
+        m->labels[n].ttl   = (uint8_t)(lse & 0xff);
+    }
+    if (n == 0) return;
+    m->n_labels = n;
+    m->have    |= PS_RM_MPLS;
+}
+
+/* Class 2: interface information (RFC 5837). The c-type says which
+ * sub-objects follow, in this order: ifIndex, address, name, MTU. */
+static void ext_iface(uint8_t ctype, const uint8_t *d, uint32_t len, struct ps_reply_meta *m)
+{
+    if (m->have & PS_RM_IFACE) return;              /* first interface object wins */
+    uint32_t i = 0;
+    uint8_t  has_index = 0, has_mtu = 0;
+    uint32_t index = 0, mtu = 0;
+    char     addr[64] = "", name[64] = "";
+
+    if (ctype & 0x08) {
+        if (i + 4 > len) return;
+        index = rd32(d + i); has_index = 1; i += 4;
+    }
+    if (ctype & 0x04) {
+        if (i + 4 > len) return;
+        const uint16_t afi = rd16(d + i);
+        i += 4;
+        const uint32_t alen = afi == 1 ? 4 : afi == 2 ? 16 : 0;
+        if (alen == 0 || i + alen > len) return;
+        if (!inet_ntop(afi == 1 ? AF_INET : AF_INET6, d + i, addr, sizeof(addr))) addr[0] = '\0';
+        i += alen;
+    }
+    if (ctype & 0x02) {
+        if (i + 1 > len) return;
+        const uint32_t nlen = d[i];                  /* includes the length byte; multiple of 4 */
+        if (nlen < 1 || i + nlen > len) return;
+        size_t k = 0;
+        for (uint32_t j = 1; j < nlen && k + 1 < sizeof(name); j++) {
+            const uint8_t c = d[i + j];
+            if (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') name[k++] = (char)c;
+        }
+        name[k] = '\0';
+        i += nlen;
+    }
+    if (ctype & 0x01) {
+        if (i + 4 > len) return;
+        mtu = rd32(d + i); has_mtu = 1;
+    }
+
+    m->if_role      = (uint8_t)(ctype >> 6);
+    m->if_has_index = has_index; m->if_index = index;
+    m->if_has_mtu   = has_mtu;   m->if_mtu   = mtu;
+    memcpy(m->if_addr, addr, sizeof(m->if_addr));
+    memcpy(m->if_name, name, sizeof(m->if_name));
+    m->have |= PS_RM_IFACE;
+}
+
+static void ext_other(uint8_t cls, uint8_t ctype, uint16_t obj_len,
+                      const uint8_t *d, uint32_t len, struct ps_reply_meta *m)
+{
+    if (m->n_ext >= PS_RM_MAX_EXT) return;
+    struct ps_rm_ext *x = &m->ext[m->n_ext++];
+    x->cls = cls; x->ctype = ctype; x->len = obj_len;
+    x->data_len = (uint8_t)(len > PS_RM_EXT_BYTES ? PS_RM_EXT_BYTES : len);
+    memcpy(x->data, d, x->data_len);
+    m->have |= PS_RM_EXT;
+}
+
+/* `e` is where an extension structure would start; it runs to the end of
+ * the packet. need_cksum: a zero checksum field is not acceptable (the
+ * legacy fixed-offset case, where nothing else says an extension exists). */
+static void parse_ext(const uint8_t *e, uint32_t len, int need_cksum, struct ps_reply_meta *m)
+{
+    if (len < 4 || (e[0] >> 4) != 2) return;
+    const uint16_t field = rd16(e + 2);
+    if (field == 0) { if (need_cksum) return; }
+    else if (cksum_fold(e, len) != 0) return;
+
+    uint32_t i = 4;
+    while (i + 4 <= len) {
+        const uint16_t obj_len = rd16(e + i);
+        if (obj_len < 4 || i + obj_len > len) break;
+        const uint8_t cls = e[i + 2], ctype = e[i + 3];
+        const uint8_t *d = e + i + 4;
+        const uint32_t dlen = (uint32_t)obj_len - 4;
+        if      (cls == 1 && ctype == 1) ext_mpls(d, dlen, m);
+        else if (cls == 2)               ext_iface(ctype, d, dlen, m);
+        else                             ext_other(cls, ctype, obj_len, d, dlen, m);
+        i += obj_len;
+    }
+}
+
+/* Find the extension structure behind a quote of `q_len` bytes.
+ * `declared` is the RFC 4884 length in bytes (0 = field not set). */
+static void find_ext(const uint8_t *q, uint32_t q_len, uint32_t declared, struct ps_reply_meta *m)
+{
+    if (declared) {
+        if (declared < q_len) parse_ext(q + declared, q_len - declared, 0, m);
+    } else if (q_len > 128) {
+        parse_ext(q + 128, q_len - 128, 1, m);       /* pre-RFC 4884 routers: fixed offset */
+    }
+}
+
 /* The quoted original datagram of an IPv4 ICMP error. `q_len` is what is
  * left of the ICMP message after its 8-byte header. */
 static void parse_quote4(const uint8_t *q, uint32_t q_len, uint8_t rfc4884_words,
@@ -125,6 +252,7 @@ static void parse_icmp4(const uint8_t *icmp, uint32_t len,
         m->have |= PS_RM_MTU;
     }
     parse_quote4(icmp + 8, len - 8, icmp[5], sent, m);
+    find_ext(icmp + 8, len - 8, (uint32_t)icmp[5] * 4, m);
 }
 
 static void parse_icmp6(const uint8_t *icmp, uint32_t len,
@@ -134,6 +262,7 @@ static void parse_icmp6(const uint8_t *icmp, uint32_t len,
     const uint8_t type = icmp[0];
     if (type != ICMP6_TIME_EXCEEDED && type != ICMP6_UNREACH) return;
     parse_quote6(icmp + 8, len - 8, icmp[4], sent, m);
+    find_ext(icmp + 8, len - 8, (uint32_t)icmp[4] * 8, m);
 }
 
 int ps_reply_meta_parse(int af, const uint8_t *pkt, uint32_t len,
