@@ -223,6 +223,7 @@ static int publish_ready(struct ps_tr *t, uint64_t now)
                                : t->reached ? "reached"
                                : dead ? "dead_gap" : "max_hops";
             t->done = 1;
+            t->done_usec = now;
             t->linger_until = now + PS_TR_LINGER_USEC;
             t->ops->publish_complete(t, t->reached, ttl, reason);
             return 1;
@@ -254,6 +255,7 @@ void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
     if (max_hops > PS_TR_MAX_TTL) max_hops = PS_TR_MAX_TTL;
     t->max_hops     = max_hops;
     t->max_dead_gap = PS_TR_DEFAULT_DEAD_GAP;
+    t->hop_ping     = 1;
     t->cur_hop      = 1;
     t->next_ttl     = 1;
     step(t, now);
@@ -282,10 +284,12 @@ int ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
     return ps_tr_on_reply_meta(t, ttl, attempt, kind, addr, icmp_type, icmp_code, NULL, rx_usec, now);
 }
 
-int ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
-                        const char *addr, int icmp_type, int icmp_code,
-                        const struct ps_reply_meta *meta,
-                        uint64_t rx_usec, uint64_t now)
+static void ping_step(struct ps_tr *t, uint64_t now);
+
+static int on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
+                    const char *addr, int icmp_type, int icmp_code,
+                    const struct ps_reply_meta *meta,
+                    uint64_t rx_usec, uint64_t now)
 {
     if (ttl < 1 || ttl > t->max_hops) return 0;
     if (!ps_tr_alive(t, now)) return 0;
@@ -349,9 +353,178 @@ int ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind k
     return 1;
 }
 
+int ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
+                        const char *addr, int icmp_type, int icmp_code,
+                        const struct ps_reply_meta *meta,
+                        uint64_t rx_usec, uint64_t now)
+{
+    const int used = on_reply(t, ttl, attempt, kind, addr, icmp_type, icmp_code, meta, rx_usec, now);
+    if (used) ping_step(t, now);
+    return used;
+}
+
 void ps_tr_tick(struct ps_tr *t, uint64_t now)
 {
     step(t, now);
+    ping_step(t, now);
+}
+
+/* ---- hop pings -------------------------------------------------------- */
+
+static struct ps_tr_ping g_ping[PS_TR_PING_CACHE_SIZE];
+static uint64_t g_ping_last;     /* when any trace last sent a ping */
+static int      g_ping_any;      /* a ping has been sent since the last reset */
+
+void ps_tr_ping_reset(void)
+{
+    memset(g_ping, 0, sizeof(g_ping));
+    g_ping_last = 0;
+    g_ping_any  = 0;
+}
+
+void ps_tr_set_hop_ping(struct ps_tr *t, int enabled) { t->hop_ping = enabled ? 1 : 0; }
+
+/* Bring an entry up to date: an unanswered ping times out; a settled result
+ * expires. Returns 1 if the entry still holds something. */
+static int ping_live(struct ps_tr_ping *e, uint64_t now)
+{
+    if (e->state == PS_TR_PING_NONE) return 0;
+    if (e->state == PS_TR_PING_SENT) {
+        if (now >= e->sent_at + PS_TR_PING_TIMEOUT_USEC) {
+            e->state        = PS_TR_PING_TIMEOUT;
+            e->settled_usec = e->sent_at + PS_TR_PING_TIMEOUT_USEC;
+        }
+        return 1;
+    }
+    if (now >= e->settled_usec + PS_TR_PING_CACHE_USEC) { e->state = PS_TR_PING_NONE; return 0; }
+    return 1;
+}
+
+static struct ps_tr_ping *ping_find(int af, const char *addr, uint64_t now)
+{
+    for (int i = 0; i < PS_TR_PING_CACHE_SIZE; i++) {
+        struct ps_tr_ping *e = &g_ping[i];
+        if (e->state == PS_TR_PING_NONE || e->af != af || strcmp(e->addr, addr) != 0) continue;
+        return ping_live(e, now) ? e : NULL;
+    }
+    return NULL;
+}
+
+const struct ps_tr_ping *ps_tr_ping_get(int af, const char *addr, uint64_t now)
+{
+    return ping_find(af, addr, now);
+}
+
+/* A slot for a new ping: a free one, else the oldest settled result. NULL if
+ * every slot holds a ping in flight. */
+static struct ps_tr_ping *ping_alloc(uint64_t now)
+{
+    struct ps_tr_ping *oldest = NULL;
+    for (int i = 0; i < PS_TR_PING_CACHE_SIZE; i++) {
+        struct ps_tr_ping *e = &g_ping[i];
+        if (!ping_live(e, now)) return e;
+        if (e->state == PS_TR_PING_SENT) continue;
+        if (!oldest || e->settled_usec < oldest->settled_usec) oldest = e;
+    }
+    return oldest;
+}
+
+int ps_tr_ping_reply(int af, const char *addr, int reply_ttl, uint64_t rx_usec)
+{
+    if (!addr || reply_ttl < 1 || reply_ttl > 255) return 0;
+    const uint64_t now = ps_tr_now();
+    struct ps_tr_ping *e = ping_find(af, addr, now);
+    if (!e || e->state != PS_TR_PING_SENT) return 0;
+    e->state        = PS_TR_PING_REPLIED;
+    e->reply_ttl    = (uint8_t)reply_ttl;
+    e->init_ttl     = ps_rm_init_ttl((uint8_t)reply_ttl);
+    e->return_hops  = (uint8_t)(e->init_ttl - reply_ttl);
+    e->rtt_ms       = rx_usec > e->sent_usec ? (double)(rx_usec - e->sent_usec) / 1000.0 : 0.0;
+    e->settled_usec = now;
+    return 1;
+}
+
+/* A hop that gets a ping: it answered with time-exceeded (a router on the
+ * path, not the destination or the end of the path). */
+static int ping_eligible(const struct ps_tr_hop *h)
+{
+    return h->replied && h->kind == PS_TR_KIND_TIME_EXCEEDED && h->addr[0] != '\0' && !h->ping_skip;
+}
+
+/* The cache entry a hop refers to, if it still belongs to that address. */
+static struct ps_tr_ping *hop_ping_entry(const struct ps_tr *t, const struct ps_tr_hop *h, uint64_t now)
+{
+    if (!h->ping_ref || h->ping_ref > PS_TR_PING_CACHE_SIZE) return NULL;
+    struct ps_tr_ping *e = &g_ping[h->ping_ref - 1];
+    if (e->af != t->af || strcmp(e->addr, h->addr) != 0) return NULL;   /* slot reused since */
+    return ping_live(e, now) ? e : NULL;
+}
+
+const struct ps_tr_ping *ps_tr_hop_ping(const struct ps_tr *t, int ttl, int *cached, uint64_t now)
+{
+    if (ttl < 1 || ttl > PS_TR_MAX_TTL) return NULL;
+    const struct ps_tr_hop *h = &t->hops[ttl];
+    if (!ping_eligible(h)) return NULL;
+    const struct ps_tr_ping *e = hop_ping_entry(t, h, now);
+    if (e && cached) *cached = !h->ping_mine;
+    return e;
+}
+
+static int is_v6_link_local(const char *addr)
+{
+    return (addr[0] == 'f' || addr[0] == 'F') && (addr[1] == 'e' || addr[1] == 'E') &&
+           (addr[2] == '8' || addr[2] == '9' || addr[2] == 'a' || addr[2] == 'A' ||
+            addr[2] == 'b' || addr[2] == 'B');
+}
+
+/* Send the pings this trace owes (at most one per call, the budget is
+ * shared), and publish the analysis once the trace is done and its pings
+ * have settled or the wait is over. */
+static void ping_step(struct ps_tr *t, uint64_t now)
+{
+    if (t->analysis_done) return;
+    const int pinging = t->hop_ping && t->ops->send_ping != NULL;
+    int outstanding = 0;
+
+    if (pinging) {
+        for (int ttl = 1; ttl < t->next_ttl && ttl <= PS_TR_MAX_TTL; ttl++) {
+            struct ps_tr_hop *h = &t->hops[ttl];
+            if (!ping_eligible(h)) continue;
+            if (h->ping_ref) {
+                const struct ps_tr_ping *e = hop_ping_entry(t, h, now);
+                if (e && e->state == PS_TR_PING_SENT) outstanding++;
+                continue;
+            }
+            if (t->af == AF_INET6 && is_v6_link_local(h->addr)) { h->ping_skip = 1; continue; }
+
+            struct ps_tr_ping *e = ping_find(t->af, h->addr, now);
+            if (e) {                                   /* another hop or trace already asked */
+                h->ping_ref = (uint16_t)(e - g_ping + 1);
+                if (e->state == PS_TR_PING_SENT) outstanding++;
+                continue;
+            }
+            outstanding++;
+            if (g_ping_any && now < g_ping_last + PS_TR_PING_INTERVAL_USEC) continue;   /* budget spent */
+            e = ping_alloc(now);
+            if (!e) continue;
+            memset(e, 0, sizeof(*e));
+            strncpy(e->addr, h->addr, sizeof(e->addr) - 1);
+            e->af      = t->af;
+            e->state   = PS_TR_PING_SENT;
+            e->sent_at = now;
+            g_ping_last = now;
+            g_ping_any  = 1;
+            h->ping_ref  = (uint16_t)(e - g_ping + 1);
+            h->ping_mine = 1;
+            const uint64_t ts = t->ops->send_ping(t, h->addr, now);
+            e->sent_usec = ts ? ts : now;
+        }
+    }
+
+    if (!t->done) return;
+    if (outstanding && now < t->done_usec + PS_TR_ANALYSIS_WAIT_USEC) return;
+    t->analysis_done = 1;
+    if (t->ops->publish_analysis) t->ops->publish_analysis(t);
 }
 
 /* ---- traceroute.hop payload ------------------------------------------- */

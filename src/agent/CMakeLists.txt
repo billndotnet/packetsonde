@@ -274,6 +274,14 @@ target_link_libraries(test_reply_meta PRIVATE packetsonde_lib)
 target_compile_definitions(test_reply_meta PRIVATE PS_TESTING=1)
 add_test(NAME test_reply_meta COMMAND test_reply_meta)
 
+# Test: trace engine hop pings and analysis timing (fake ops, synthetic clock)
+add_executable(test_trace_engine_ping tests/test_trace_engine_ping.c src/trace_engine.c src/reply_meta.c src/platform/unix.c)
+target_include_directories(test_trace_engine_ping PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(test_trace_engine_ping PRIVATE packetsonde_lib)
+target_compile_definitions(test_trace_engine_ping PRIVATE PS_TESTING=1)
+add_test(NAME test_trace_engine_ping COMMAND test_trace_engine_ping)
+
 # Test: ICMP traceroute module (includes .c directly — no root or network needed)
 add_executable(test_icmp_traceroute tests/test_icmp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c src/reply_meta.c)
 target_include_directories(test_icmp_traceroute PRIVATE
