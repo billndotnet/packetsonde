@@ -158,6 +158,7 @@ struct ps_tr {
     uint64_t done_usec;             /* when */
     int      hop_ping;              /* send hop pings (ps_tr_set_hop_ping) */
     int      analysis_done;         /* publish_analysis called */
+    uint64_t ping_wait_since;       /* waiting for the shared ping budget since then (0 = not waiting) */
     uint64_t linger_until;          /* when done: late replies accepted until then */
     struct ps_tr_hop hops[PS_TR_MAX_TTL + 1];   /* index = TTL */
 };
@@ -216,7 +217,9 @@ void ps_tr_set_hop_ping(struct ps_tr *t, int enabled);
  * ping in flight. */
 const struct ps_tr_ping *ps_tr_ping_get(int af, const char *addr, uint64_t now);
 int  ps_tr_ping_reply(int af, const char *addr, int reply_ttl, uint64_t rx_usec);
-void ps_tr_ping_reset(void);   /* tests */
+void ps_tr_ping_reset(void);
+/* Cache entries examined by lookups since start (a cost counter for tests and diagnostics). */
+uint64_t ps_tr_ping_stat_compares(void);   /* tests */
 
 /* The ping result for the responder of `ttl`, or NULL (silent hop, not a
  * time-exceeded hop, pings off, not sent yet). `*cached` (may be NULL) = 1

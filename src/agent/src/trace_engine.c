@@ -375,12 +375,22 @@ static struct ps_tr_ping g_ping[PS_TR_PING_CACHE_SIZE];
 static uint64_t g_ping_last;     /* when any trace last sent a ping */
 static int      g_ping_any;      /* a ping has been sent since the last reset */
 
+/* Sharing the budget between traces: a trace that owes a ping notes when it
+ * started waiting, and g_ping_front is the earliest such time among the
+ * traces refused since the last ping went out. When the budget frees, a trace
+ * that has waited less than that leaves it to the one in front. */
+static uint64_t g_ping_front = UINT64_MAX;
+
 void ps_tr_ping_reset(void)
 {
     memset(g_ping, 0, sizeof(g_ping));
     g_ping_last = 0;
     g_ping_any  = 0;
+    g_ping_front = UINT64_MAX;
 }
+
+static uint64_t g_ping_compares;
+uint64_t ps_tr_ping_stat_compares(void) { return g_ping_compares; }
 
 void ps_tr_set_hop_ping(struct ps_tr *t, int enabled) { t->hop_ping = enabled ? 1 : 0; }
 
@@ -400,10 +410,26 @@ static int ping_live(struct ps_tr_ping *e, uint64_t now)
     return 1;
 }
 
+/* The cache is split into sets of PING_WAYS slots; an address lives only in
+ * the set its hash names, so a lookup examines PING_WAYS entries, not the
+ * whole cache (lookups run per hop on every tick of every trace). */
+#define PING_WAYS 8
+#define PING_SETS (PS_TR_PING_CACHE_SIZE / PING_WAYS)
+
+static int ping_set(int af, const char *addr)
+{
+    uint32_t h = 2166136261u ^ (uint32_t)af;
+    for (const unsigned char *p = (const unsigned char *)addr; *p; p++) h = (h ^ *p) * 16777619u;
+    h ^= h >> 15;
+    return (int)(h % PING_SETS) * PING_WAYS;
+}
+
 static struct ps_tr_ping *ping_find(int af, const char *addr, uint64_t now)
 {
-    for (int i = 0; i < PS_TR_PING_CACHE_SIZE; i++) {
+    const int base = ping_set(af, addr);
+    for (int i = base; i < base + PING_WAYS; i++) {
         struct ps_tr_ping *e = &g_ping[i];
+        g_ping_compares++;
         if (e->state == PS_TR_PING_NONE || e->af != af || strcmp(e->addr, addr) != 0) continue;
         return ping_live(e, now) ? e : NULL;
     }
@@ -415,12 +441,13 @@ const struct ps_tr_ping *ps_tr_ping_get(int af, const char *addr, uint64_t now)
     return ping_find(af, addr, now);
 }
 
-/* A slot for a new ping: a free one, else the oldest settled result. NULL if
- * every slot holds a ping in flight. */
-static struct ps_tr_ping *ping_alloc(uint64_t now)
+/* A slot for a new ping to addr: a free one in its set, else the set's
+ * oldest settled result. NULL if every slot of the set holds a ping in flight. */
+static struct ps_tr_ping *ping_alloc(int af, const char *addr, uint64_t now)
 {
     struct ps_tr_ping *oldest = NULL;
-    for (int i = 0; i < PS_TR_PING_CACHE_SIZE; i++) {
+    const int base = ping_set(af, addr);
+    for (int i = base; i < base + PING_WAYS; i++) {
         struct ps_tr_ping *e = &g_ping[i];
         if (!ping_live(e, now)) return e;
         if (e->state == PS_TR_PING_SENT) continue;
@@ -485,6 +512,7 @@ static void ping_step(struct ps_tr *t, uint64_t now)
     if (t->analysis_done) return;
     const int pinging = t->hop_ping && t->ops->send_ping != NULL;
     int outstanding = 0;
+    int owed = 0;               /* a hop still needs a ping sent */
 
     if (pinging) {
         for (int ttl = 1; ttl < t->next_ttl && ttl <= PS_TR_MAX_TTL; ttl++) {
@@ -504,9 +532,20 @@ static void ping_step(struct ps_tr *t, uint64_t now)
                 continue;
             }
             outstanding++;
-            if (g_ping_any && now < g_ping_last + PS_TR_PING_INTERVAL_USEC) continue;   /* budget spent */
-            e = ping_alloc(now);
+            owed = 1;
+            if (!t->ping_wait_since) t->ping_wait_since = now;
+            if (g_ping_any && now < g_ping_last + PS_TR_PING_INTERVAL_USEC) {           /* budget spent */
+                if (t->ping_wait_since < g_ping_front) g_ping_front = t->ping_wait_since;
+                continue;
+            }
+            /* Someone has waited longer: theirs, unless they have gone away
+             * (nobody took a free budget for two further intervals). */
+            if (g_ping_any && g_ping_front < t->ping_wait_since &&
+                now < g_ping_last + 3 * PS_TR_PING_INTERVAL_USEC) continue;
+            e = ping_alloc(t->af, h->addr, now);
             if (!e) continue;
+            g_ping_front = UINT64_MAX;
+            t->ping_wait_since = 0;             /* back of the queue for the next one */
             memset(e, 0, sizeof(*e));
             strncpy(e->addr, h->addr, sizeof(e->addr) - 1);
             e->af      = t->af;
@@ -516,10 +555,13 @@ static void ping_step(struct ps_tr *t, uint64_t now)
             g_ping_any  = 1;
             h->ping_ref  = (uint16_t)(e - g_ping + 1);
             h->ping_mine = 1;
+            owed = 0;
             const uint64_t ts = t->ops->send_ping(t, h->addr, now);
             e->sent_usec = ts ? ts : now;
         }
     }
+
+    if (!owed) t->ping_wait_since = 0;          /* nothing to send: not in the queue */
 
     if (!t->done) return;
     if (outstanding && now < t->done_usec + PS_TR_ANALYSIS_WAIT_USEC) return;

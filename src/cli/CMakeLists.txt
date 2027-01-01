@@ -322,6 +322,10 @@ if(BUILD_TESTING)
     add_executable(fake_trace_agent tests/fake_trace_agent.c)
     target_link_libraries(fake_trace_agent PRIVATE packetsonde_lib)
 
+    add_test(NAME test_psctl_trace_busy
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psctl_trace_busy.sh)
+    set_tests_properties(test_psctl_trace_busy PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
     add_test(NAME test_probe_traceroute_agent
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_probe_traceroute_agent.sh)
     set_tests_properties(test_probe_traceroute_agent PROPERTIES

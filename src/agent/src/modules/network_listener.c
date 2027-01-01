@@ -888,11 +888,12 @@ static int nl_init(ps_module_ctx_t *ctx) {
      * PS_AGENT_SOCKET_LOCKED, which makes it ignore any socket named on its
      * command line. Where the agent registered ps_nl_set_agent_client_hook()
      * the subprocess instead inherits a connected socket as the descriptor
-     * named by PS_AGENT_SOCKET_FD. Set here only when main has not (tests, embedding), and
-     * before the accept thread exists. */
+     * named by PS_AGENT_SOCKET_FD. Set here only when main has not (tests, embedding): the agent's main
+     * exports all three before any thread exists, so nothing is written to
+     * the environment here while other modules' threads may read it. */
     if (!getenv("PS_AGENT_SOCKET"))        setenv("PS_AGENT_SOCKET", "none", 1);
     if (!getenv("PS_AGENT_SOCKET_LOCKED")) setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
-    {
+    if (!getenv("PS_AGENT_SOCKET_FD")) {
         char num[16];
         snprintf(num, sizeof(num), "%d", PS_NL_AGENT_FD);
         setenv("PS_AGENT_SOCKET_FD", num, 1);

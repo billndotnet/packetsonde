@@ -753,11 +753,14 @@ static void ipc_take_pairs(struct ps_ipc_server *srv)
     pthread_mutex_unlock(&g_pair_lock);
 
     for (int k = 0; k < n; k++) {
-        int slot = -1;
-        for (int i = 0; i < PS_IPC_MAX_CLIENTS && slot < 0; i++)
-            if (srv->clients[i].fd < 0) slot = i;
-        if (slot < 0) {
-            ps_warn("ipc_server: max clients (%d) reached, rejecting in-process client", PS_IPC_MAX_CLIENTS);
+        int slot = -1, inproc = 0;
+        for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++) {
+            if (srv->clients[i].fd < 0) { if (slot < 0) slot = i; }
+            else if (srv->clients[i].inproc) inproc++;
+        }
+        if (slot < 0 || inproc >= PS_IPC_MAX_INPROC) {
+            ps_warn("ipc_server: no slot for an in-process client (%d of %d in-process, %d clients)",
+                    inproc, PS_IPC_MAX_INPROC, srv->client_count);
             close(fds[k]);
             continue;
         }
@@ -766,6 +769,7 @@ static void ipc_take_pairs(struct ps_ipc_server *srv)
         srv->clients[slot].fd   = fds[k];
         srv->clients[slot].ssl  = NULL;
         srv->clients[slot].dead = 0;
+        srv->clients[slot].inproc = 1;
         ps_frame_reader_init(&srv->clients[slot].reader);
         srv->client_count++;
         ps_info("ipc_server: in-process client connected (slot %d, fd %d)", slot, fds[k]);
@@ -788,6 +792,7 @@ static void ipc_drop_client(struct ps_ipc_server *srv, int slot)
     }
     srv->clients[slot].fd = -1;
     srv->clients[slot].dead = 0;
+    srv->clients[slot].inproc = 0;
     srv->client_count--;
 }
 

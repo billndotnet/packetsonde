@@ -62,22 +62,31 @@ int main(void)
     pump(3);
     CHECK(g_srv.client_count == 0, "closing the end frees the slot");
 
-    /* Full table: the extra pair is closed by the server, the caller sees end of stream. */
-    int fds[PS_IPC_MAX_CLIENTS + 1];
-    for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++) fds[i] = ps_ipc_server_client_pair(&g_srv);
+    /* In-process clients may hold at most PS_IPC_MAX_INPROC slots, so they
+     * cannot lock socket clients out; one over is closed by the server and
+     * the caller sees end of stream. */
+    int fds[PS_IPC_MAX_INPROC + 1];
+    for (int i = 0; i < PS_IPC_MAX_INPROC; i++) fds[i] = ps_ipc_server_client_pair(&g_srv);
     pump(3);
-    fds[PS_IPC_MAX_CLIENTS] = ps_ipc_server_client_pair(&g_srv);
-    CHECK(fds[PS_IPC_MAX_CLIENTS] >= 0, "a pair is still handed out when the table is full");
+    fds[PS_IPC_MAX_INPROC] = ps_ipc_server_client_pair(&g_srv);
+    CHECK(fds[PS_IPC_MAX_INPROC] >= 0, "a pair is still handed out when the in-process slots are taken");
     pump(3);
-    CHECK(g_srv.client_count == PS_IPC_MAX_CLIENTS, "the table takes its maximum");
+    CHECK(PS_IPC_MAX_INPROC < PS_IPC_MAX_CLIENTS, "in-process clients cannot fill the table");
+    CHECK(g_srv.client_count == PS_IPC_MAX_INPROC, "in-process clients stop at their cap");
     char b;
     int eofs = 0;
-    for (int i = 0; i <= PS_IPC_MAX_CLIENTS; i++) {
+    for (int i = 0; i <= PS_IPC_MAX_INPROC; i++) {
         fcntl(fds[i], F_SETFL, O_NONBLOCK);
         if (read(fds[i], &b, 1) == 0) eofs++;
     }
-    CHECK(eofs == 1, "exactly the pair that did not fit is closed");
-    for (int i = 0; i <= PS_IPC_MAX_CLIENTS; i++) close(fds[i]);
+    CHECK(eofs == 1, "exactly the pair over the cap is closed");
+    close(fds[0]);
+    pump(3);
+    int again = ps_ipc_server_client_pair(&g_srv);
+    pump(3);
+    CHECK(g_srv.client_count == PS_IPC_MAX_INPROC, "a freed in-process slot can be taken again");
+    close(again);
+    for (int i = 1; i <= PS_IPC_MAX_INPROC; i++) close(fds[i]);
     pump(3);
     CHECK(g_srv.client_count == 0, "all slots free again");
 

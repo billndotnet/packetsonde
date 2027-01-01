@@ -19,16 +19,27 @@ static void add(struct segs *g, int kind, int from, int to, int hidden, int exac
     s->hidden_hops = hidden; s->hidden_exact = exact; s->confidence = conf; s->evidence = ev;
 }
 
-static int is_opaque(const struct ps_mpls_hop *h)
+static int has_labels(const struct ps_mpls_hop *h)
 {
-    if (!h->answered || h->n_labels <= 0) return 0;
+    return h->answered && h->n_labels > 0;
+}
+
+/* Opaque: a lone labelled hop whose label TTL is just under 255. A labelled
+ * hop next to another labelled hop is part of a tunnel whose routers show
+ * themselves, whatever its label TTL. */
+static int is_opaque(const struct ps_mpls_hop *hops, int n, int i)
+{
+    const struct ps_mpls_hop *h = &hops[i];
+    if (!has_labels(h)) return 0;
+    if (i > 0 && has_labels(&hops[i - 1]) && hops[i - 1].ttl + 1 == h->ttl) return 0;
+    if (i + 1 < n && has_labels(&hops[i + 1]) && h->ttl + 1 == hops[i + 1].ttl) return 0;
     const int hidden = 255 - h->lse_ttl;
     return hidden >= 1 && hidden <= PS_MPLS_OPAQUE_MAX_HIDDEN;
 }
 
-static int is_labelled(const struct ps_mpls_hop *h)
+static int is_labelled(const struct ps_mpls_hop *hops, int n, int i)
 {
-    return h->answered && h->n_labels > 0 && !is_opaque(h);
+    return has_labels(&hops[i]) && !is_opaque(hops, n, i);
 }
 
 /* Time-exceeded return length minus echo return length, on a router whose
@@ -58,16 +69,16 @@ int ps_mpls_infer(const struct ps_mpls_hop *hops, int n,
     /* Explicit: runs of labelled hops at consecutive TTLs. Opaque: each
      * labelled hop whose label TTL is just under 255. */
     for (int i = 0; i < n; ) {
-        if (is_opaque(&hops[i])) {
+        if (is_opaque(hops, n, i)) {
             add(&g, PS_MPLS_OPAQUE, hops[i].ttl - 1, hops[i].ttl, 255 - hops[i].lse_ttl, 0,
                 PS_MPLS_HIGH, PS_MPLS_EV_LABELS | PS_MPLS_EV_LSE_TTL);
             used[i++] = 1;
             continue;
         }
-        if (!is_labelled(&hops[i])) { i++; continue; }
+        if (!is_labelled(hops, n, i)) { i++; continue; }
         int j = i;
         used[i] = 1;
-        while (j + 1 < n && is_labelled(&hops[j + 1]) && adjacent(&hops[j], &hops[j + 1])) used[++j] = 1;
+        while (j + 1 < n && is_labelled(hops, n, j + 1) && adjacent(&hops[j], &hops[j + 1])) used[++j] = 1;
         add(&g, PS_MPLS_EXPLICIT, hops[i].ttl, hops[j].ttl, 0, 1, PS_MPLS_HIGH, PS_MPLS_EV_LABELS);
         i = j + 1;
     }
@@ -111,7 +122,8 @@ int ps_mpls_infer(const struct ps_mpls_hop *hops, int n,
     /* Invisible, measured: on a router whose time-exceeded starts at 255 and
      * echo reply at 64, the return tunnel shows as the difference of the two
      * return lengths. Every such router behind the tunnel shows it too, so
-     * only an increase over the previous measurable hop counts. */
+     * only an increase over the largest difference seen so far counts (a
+     * difference that dips and comes back is path noise, not a new tunnel). */
     unsigned char measured_to[MAX_HOPS] = { 0 };
     int prev = -1, prev_gap = 0;
     for (int i = 0; i < n; i++) {
@@ -129,7 +141,7 @@ int ps_mpls_infer(const struct ps_mpls_hop *hops, int n,
             measured_to[i] = 1;
         }
         prev = i;
-        prev_gap = gap;
+        if (gap > prev_gap) prev_gap = gap;
     }
 
     /* Invisible, suspected: the return path grows several hops more than the

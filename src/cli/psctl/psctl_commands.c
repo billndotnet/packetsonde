@@ -1,6 +1,7 @@
 #include "psctl_commands.h"
 #include "psctl_trace_view.h"
 
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -230,19 +231,32 @@ int psctl_cmd_disable(struct psctl_conn *conn, int argc, char **argv, enum psctl
 /* Receive frames for one trace job until it finishes or `timeout_ms` passes.
  * After traceroute.complete the wait for traceroute.analysis is bounded by
  * PSCTL_TV_ANALYSIS_GRACE_MS. Returns 1 if traceroute.complete was seen. */
+static long trace_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* The waits are deadlines on the clock: the agent sends every client every
+ * frame, so frames of other jobs must not use up this trace's time. */
 static int trace_wait(struct psctl_conn *conn, struct psctl_trace_view *view, int timeout_ms)
 {
     char ch[CHAN_SZ], pl[PAYL_SZ];
-    int left = timeout_ms, finished = 0;
-    while (!finished && left > 0) {
-        const int slice = psctl_tv_complete_seen(view) ? 100 : 500;
+    long deadline = trace_now_ms() + timeout_ms;
+    int finished = 0;
+    while (!finished) {
+        const long left = deadline - trace_now_ms();
+        if (left <= 0) break;
+        const int slice = left < 500 ? (int)left : 500;
         if (psctl_recv(conn, ch, sizeof(ch), pl, sizeof(pl), slice) == 0) {
             const int was_complete = psctl_tv_complete_seen(view);
             finished = psctl_tv_feed(view, ch, pl);
-            if (!was_complete && psctl_tv_complete_seen(view) && left > PSCTL_TV_ANALYSIS_GRACE_MS)
-                left = PSCTL_TV_ANALYSIS_GRACE_MS;
+            if (!was_complete && psctl_tv_complete_seen(view)) {
+                const long grace = trace_now_ms() + PSCTL_TV_ANALYSIS_GRACE_MS;
+                if (grace < deadline) deadline = grace;
+            }
         }
-        left -= slice;
     }
     psctl_tv_finish(view);
     return psctl_tv_complete_seen(view);

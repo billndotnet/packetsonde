@@ -1155,6 +1155,11 @@ int main(int argc, char **argv)
      * module thread exists. */
     setenv("PS_AGENT_SOCKET", sock_path ? sock_path : "none", 1);
     setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
+    {   /* the descriptor a listener subprocess inherits its agent socket as */
+        char num[16];
+        snprintf(num, sizeof(num), "%d", PS_NL_AGENT_FD);
+        setenv("PS_AGENT_SOCKET_FD", num, 1);
+    }
 
     /* Unix socket access policy (review C2). Default: owner-only (0600) plus
      * a peer-uid check allowing root, the agent's own uid, and one client

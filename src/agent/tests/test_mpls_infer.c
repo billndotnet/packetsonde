@@ -227,6 +227,38 @@ static void test_limits_and_names(void)
           "evidence names respect max");
 }
 
+/* Review findings: routers that are visibly adjacent hide nothing between them. */
+static void test_opaque_needs_a_lone_hop(void)
+{
+    printf("test_opaque_needs_a_lone_hop\n");
+    struct ps_mpls_segment out[8];
+    struct ps_mpls_hop a[] = { hop(1, 1), hop(2, 2), labelled(3, 3, 254), labelled(4, 4, 253), hop(5, 5) };
+    int n = ps_mpls_infer(a, 5, out, 8);
+    CHECK(n == 1 && seg_is(&out[0], PS_MPLS_EXPLICIT, 3, 4, 0, 1, PS_MPLS_HIGH, PS_MPLS_EV_LABELS),
+          "adjacent labelled hops with label TTLs 254, 253: one explicit segment, nothing hidden");
+    struct ps_mpls_hop b[] = { hop(1, 1), labelled(2, 2, 1), labelled(3, 3, 1), labelled(4, 4, 252), hop(5, 5) };
+    n = ps_mpls_infer(b, 5, out, 8);
+    CHECK(n == 1 && seg_is(&out[0], PS_MPLS_EXPLICIT, 2, 4, 0, 1, PS_MPLS_HIGH, PS_MPLS_EV_LABELS),
+          "a high label TTL at the end of a labelled run stays explicit");
+    struct ps_mpls_hop c[] = { hop(1, 1), labelled(2, 2, 252), silent(3), labelled(4, 4, 1), hop(5, 5) };
+    n = ps_mpls_infer(c, 5, out, 8);
+    CHECK(n == 2 && seg_is(&out[0], PS_MPLS_OPAQUE, 1, 2, 3, 0, PS_MPLS_HIGH, PS_MPLS_EV_LABELS | PS_MPLS_EV_LSE_TTL),
+          "a labelled hop two TTLs away does not make it part of a run");
+}
+
+static void test_measured_uses_the_largest_gap_so_far(void)
+{
+    printf("test_measured_uses_the_largest_gap_so_far\n");
+    struct ps_mpls_segment out[8];
+    struct ps_mpls_hop h[5];
+    const int gaps[] = { 0, 1, 0, 1, 3 };
+    for (int i = 0; i < 5; i++) { h[i] = hop(i + 1, i + 1 + gaps[i]); echo(&h[i], 64, i + 1); }
+    int n = ps_mpls_infer(h, 5, out, 8);
+    CHECK(n == 2, "return gaps 0,1,0,1,3: the repeat of 1 is not a second tunnel");
+    CHECK(n == 2 && out[0].from_ttl == 1 && out[0].to_ttl == 2 && out[0].hidden_hops == 1, "first rise: 1 hidden after hop 1");
+    CHECK(n == 2 && out[1].from_ttl == 4 && out[1].to_ttl == 5 && out[1].hidden_hops == 2, "later rise counts only what exceeds the largest so far");
+}
+
 int main(void)
 {
     test_explicit();
@@ -235,6 +267,8 @@ int main(void)
     test_invisible_measured();
     test_invisible_suspected();
     test_limits_and_names();
+    test_opaque_needs_a_lone_hop();
+    test_measured_uses_the_largest_gap_so_far();
     printf("\n%d/%d checks passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
 }

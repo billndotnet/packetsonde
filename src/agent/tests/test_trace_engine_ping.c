@@ -281,7 +281,7 @@ static void test_analysis_deadline(void)
         ts[i] = &g_busy[i];
     }
     start(&t, &r, &k_ops, AF_INET, "192.0.2.50", 30);
-    ts[BUSY] = &t;                              /* ticked last: its ping queues behind the others */
+    ts[BUSY] = &t;
     /* Setup only: keep the low-TTL probe pacing out of the way so every
      * trace has probed TTLs 1-3 (this test is about the ping budget). */
     for (int k = 0; k < 40; k++) { ps_tr_pace_reset(); run(ts, BUSY + 1, 5); }
@@ -294,12 +294,15 @@ static void test_analysis_deadline(void)
             snprintf(addr, sizeof(addr), "10.%d.0.%d", i + 1, ttl);
             te(&g_busy[i], ttl, addr);          /* 75 pings queued: 1.5 s at one per 20 ms */
         }
-    te(&t, 1, "192.0.2.1");
-    dest(&t, 2, "192.0.2.50");
+    /* With the budget shared in turn among 26 traces, this one is served
+     * about every 520 ms: four pings owed cannot all go out within 1.5 s. */
+    for (int ttl = 1; ttl <= 4; ttl++) { snprintf(addr, sizeof(addr), "192.0.2.%d", ttl); te(&t, ttl, addr); }
+    ps_tr_pace_reset(); run(ts, BUSY + 1, 40);  /* TTL 5 goes out */
+    dest(&t, 5, "192.0.2.50");
     CHECK(r.completes == 1, "complete published");
     const uint64_t done = r.complete_at;
     while (g_now < done + 1400000ULL) run(ts, BUSY + 1, 1);
-    CHECK(r.pings == 0, "its ping is still waiting for the shared budget at +1.4 s");
+    CHECK(r.pings >= 1 && r.pings < 4, "it has had its turns, and a ping is still waiting for the shared budget at +1.4 s");
     CHECK(r.analyses == 0, "analysis not published yet");
     while (g_now < done + 1600000ULL) run(ts, BUSY + 1, 1);
     CHECK(r.analyses == 1, "published at the deadline without waiting further");
@@ -386,11 +389,70 @@ static void test_cache_turnover(void)
         ps_tr_ping_reply(AF_INET, addr, 60, g_now);
     }
     CHECK(sent_all, "every one of 1124 distinct routers was pinged");
-    CHECK(ps_tr_ping_get(AF_INET, "10.0.0.1", g_now) == NULL, "the oldest result was evicted");
+    int cached = 0;
+    for (int i = 0; i < PS_TR_PING_CACHE_SIZE + 100; i++) {
+        char a2[64];
+        snprintf(a2, sizeof(a2), "10.%d.%d.1", i / 250, i % 250);
+        if (ps_tr_ping_get(AF_INET, a2, g_now)) cached++;
+    }
+    CHECK(cached >= PS_TR_PING_CACHE_SIZE / 2 && cached < PS_TR_PING_CACHE_SIZE + 100, "older results made room (some evicted, most kept)");
     CHECK(ps_tr_ping_get(AF_INET, addr, g_now) != NULL, "the newest result is cached");
     dest(&t, 2, "192.0.2.50");
     run1(&t, 2);
     CHECK(r.analyses == 1, "analysis still published");
+}
+
+/* Review finding: a lookup must not walk the whole cache (it runs per hop, per tick). */
+static void test_lookup_cost(void)
+{
+    printf("test_lookup_cost\n");
+    reset_all();
+    struct ps_tr t; struct rec r;
+    char addr[64];
+    for (int i = 0; i < 900; i++) {
+        ps_tr_pace_reset();
+        start(&t, &r, &k_ops, AF_INET, "192.0.2.50", 30);
+        run1(&t, 30);
+        snprintf(addr, sizeof(addr), "10.%d.%d.1", i / 250, i % 250);
+        te(&t, 1, addr);
+        run1(&t, 25);
+        ps_tr_ping_reply(AF_INET, addr, 60, g_now);
+    }
+    uint64_t before = ps_tr_ping_stat_compares();
+    (void)ps_tr_ping_get(AF_INET, "10.200.200.200", g_now);
+    (void)ps_tr_ping_get(AF_INET, addr, g_now);
+    uint64_t cost = ps_tr_ping_stat_compares() - before;
+    CHECK(cost <= 32, "two lookups in a cache of 900 entries look at a handful of entries");
+}
+
+/* Review finding: concurrent traces share the ping budget instead of the first job slots taking it all. */
+static void test_budget_is_shared_fairly(void)
+{
+    printf("test_budget_is_shared_fairly\n");
+    reset_all();
+    enum { N = 6 };
+    struct ps_tr t[N]; struct rec r[N]; struct ps_tr *ts[N];
+    char addr[64];
+    for (int k = 0; k < N; k++) {
+        ps_tr_pace_reset();
+        start(&t[k], &r[k], &k_ops, AF_INET, "192.0.2.50", 30);
+        ts[k] = &t[k];
+        run1(&t[k], 90);             /* the first four TTLs are out */
+    }
+    for (int k = 0; k < N; k++)
+        for (int ttl = 1; ttl <= 4; ttl++) {
+            snprintf(addr, sizeof(addr), "10.9.%d.%d", k, ttl);
+            te(&t[k], ttl, addr);
+        }
+    run(ts, N, 125);                 /* room for 6 or 7 of the 24 pings owed */
+    int min = 99, max = 0;
+    for (int k = 0; k < N; k++) { if (r[k].pings < min) min = r[k].pings; if (r[k].pings > max) max = r[k].pings; }
+    CHECK(min >= 1, "after six ping intervals every one of six traces has sent a ping");
+    CHECK(max <= 2, "no trace is served three times before another is served once");
+    run(ts, N, 600);
+    int all = 1;
+    for (int k = 0; k < N; k++) if (r[k].pings != 4) all = 0;
+    CHECK(all, "in the end every trace sent all four of its pings");
 }
 
 int main(void)
@@ -407,6 +469,8 @@ int main(void)
     test_hop_ping_off();
     test_v6_linklocal();
     test_cache_turnover();
+    test_lookup_cost();
+    test_budget_is_shared_fairly();
 
     printf("\n%d/%d checks passed\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
