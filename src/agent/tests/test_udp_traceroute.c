@@ -543,7 +543,7 @@ static void test_ipv6_hop_address_udp(void)
 
     uint8_t pkt[160];
     struct in6_addr f6; inet_pton(AF_INET6, "2001:db8::1", &f6);
-    ps_priv_build_v6_synth_hdr(pkt, &f6, 58, sizeof(icmp));
+    ps_priv_build_v6_synth_hdr(pkt, &f6, 58, sizeof(icmp), 0);
     memcpy(pkt + PS_PRIV_V6_SYNTH_HDR_LEN, icmp, sizeof(icmp));
     udp_tr_on_response(&ctx, pkt, PS_PRIV_V6_SYNTH_HDR_LEN + sizeof(icmp), 0, st->recv_sock6);
     CHECK(j->tr.hops[1].replied, "udp v6: hop 1 accepted");

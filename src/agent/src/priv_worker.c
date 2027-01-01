@@ -829,7 +829,8 @@ static int run_loop(void)
                      * sender from the source address and prefix a synthetic
                      * header so modules can report the hop (review H9). */
                     ps_priv_build_v6_synth_hdr(recv_buf, &from.sin6_addr,
-                                               (uint8_t)g_raw[i].proto, (uint16_t)n);
+                                               (uint8_t)g_raw[i].proto, (uint16_t)n,
+                                               ps_priv_hop_limit_from_cmsg(&msg));
                     out = recv_buf;
                     n += PS_PRIV_V6_SYNTH_HDR_LEN;
                 }

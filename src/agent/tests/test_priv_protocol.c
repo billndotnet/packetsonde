@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "priv_protocol.h"
@@ -185,6 +186,55 @@ static void test_wall_to_mono(void)
     printf("  PASS: wall-clock stamp to monotonic\n");
 }
 
+/* The synthetic IPv6 header carries the reply's hop limit in byte 7. */
+static void test_v6_synth_hdr_hop_limit(void)
+{
+    uint8_t out[PS_PRIV_V6_SYNTH_HDR_LEN];
+    struct in6_addr src;
+    inet_pton(AF_INET6, "2001:db8::9", &src);
+
+    memset(out, 0xaa, sizeof(out));
+    assert(ps_priv_build_v6_synth_hdr(out, &src, 58, 0x0123, 58) == PS_PRIV_V6_SYNTH_HDR_LEN);
+    assert(out[0] == 0x60);
+    assert(out[4] == 0x01 && out[5] == 0x23);
+    assert(out[6] == 58);
+    assert(out[7] == 58);
+    assert(memcmp(out + 8, &src, 16) == 0);
+
+    ps_priv_build_v6_synth_hdr(out, &src, 58, 8, 0);
+    assert(out[7] == 0);                                   /* unknown */
+    assert(ps_priv_build_v6_synth_hdr(NULL, &src, 58, 8, 64) == 0);
+}
+
+/* The hop limit is read from the IPV6_HOPLIMIT control message. */
+static void test_hop_limit_from_cmsg(void)
+{
+    union { struct cmsghdr align; uint8_t buf[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct timeval))]; } ctl;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    memset(&ctl, 0, sizeof(ctl));
+
+    assert(ps_priv_hop_limit_from_cmsg(&msg) == 0);        /* no control data */
+
+    msg.msg_control    = ctl.buf;
+    msg.msg_controllen = CMSG_SPACE(sizeof(struct timeval)) + CMSG_SPACE(sizeof(int));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_TIMESTAMP; c->cmsg_len = CMSG_LEN(sizeof(struct timeval));
+    c = CMSG_NXTHDR(&msg, c);
+    assert(c != NULL);
+    c->cmsg_level = IPPROTO_IPV6; c->cmsg_type = PS_PRIV_IPV6_HOPLIMIT; c->cmsg_len = CMSG_LEN(sizeof(int));
+    int hl = 58;
+    memcpy(CMSG_DATA(c), &hl, sizeof(hl));
+    assert(ps_priv_hop_limit_from_cmsg(&msg) == 58);
+
+    hl = 999;                                              /* out of range: unknown */
+    memcpy(CMSG_DATA(c), &hl, sizeof(hl));
+    assert(ps_priv_hop_limit_from_cmsg(&msg) == 0);
+
+    msg.msg_controllen = CMSG_SPACE(sizeof(struct timeval));   /* only the timestamp */
+    assert(ps_priv_hop_limit_from_cmsg(&msg) == 0);
+}
+
 int main(void)
 {
     printf("test_priv_protocol:\n");
@@ -196,6 +246,8 @@ int main(void)
     test_dport_filter_program();
     test_raw_response_timestamp_roundtrip();
     test_wall_to_mono();
+    test_v6_synth_hdr_hop_limit();
+    test_hop_limit_from_cmsg();
 
     /* activity async frame encode round-trip */
     {

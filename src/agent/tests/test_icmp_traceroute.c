@@ -525,7 +525,7 @@ static uint32_t make_v6_reply(uint8_t *out, const char *from, const char *target
         ilen = sizeof(icmp);
     }
     struct in6_addr f6; inet_pton(AF_INET6, from, &f6);
-    ps_priv_build_v6_synth_hdr(out, &f6, 58, (uint16_t)ilen);
+    ps_priv_build_v6_synth_hdr(out, &f6, 58, (uint16_t)ilen, 0);
     memcpy(out + PS_PRIV_V6_SYNTH_HDR_LEN, icmp, ilen);
     return PS_PRIV_V6_SYNTH_HDR_LEN + ilen;
 }
