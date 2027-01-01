@@ -84,6 +84,7 @@ set(AGENT_CORE_SOURCES
     src/iface_snapshot.c
     src/rdns.c
     src/trace_engine.c
+    src/reply_meta.c
     src/modules/icmp_traceroute.c
     src/modules/tcp_traceroute.c
     src/modules/udp_traceroute.c
@@ -264,6 +265,14 @@ target_include_directories(test_flow_tracker_status PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compat ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(test_flow_tracker_status PRIVATE packetsonde_lib)
 add_test(NAME test_flow_tracker_status COMMAND test_flow_tracker_status)
+
+# Test: shared traceroute reply parser (pure; no root or network needed)
+add_executable(test_reply_meta tests/test_reply_meta.c src/reply_meta.c)
+target_include_directories(test_reply_meta PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(test_reply_meta PRIVATE packetsonde_lib)
+target_compile_definitions(test_reply_meta PRIVATE PS_TESTING=1)
+add_test(NAME test_reply_meta COMMAND test_reply_meta)
 
 # Test: ICMP traceroute module (includes .c directly — no root or network needed)
 add_executable(test_icmp_traceroute tests/test_icmp_traceroute.c src/platform/unix.c src/rdns.c src/trace_engine.c)
