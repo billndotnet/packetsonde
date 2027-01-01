@@ -80,6 +80,7 @@ set(CLI_SOURCES
     runstate.c
     findings_util/reader.c
     findings_util/filter.c
+    probe/agent_trace.c
     psctl/psctl_commands.c
     psctl/psctl_connection.c
     psctl/psctl_format.c
@@ -139,6 +140,11 @@ if(BUILD_TESTING)
     target_include_directories(test_psctl_trace_view PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/psctl)
     target_link_libraries(test_psctl_trace_view PRIVATE packetsonde_lib)
     add_test(NAME test_psctl_trace_view COMMAND test_psctl_trace_view)
+
+    add_executable(test_agent_trace tests/test_agent_trace.c probe/agent_trace.c)
+    target_include_directories(test_agent_trace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_agent_trace PRIVATE packetsonde_lib)
+    add_test(NAME test_agent_trace COMMAND test_agent_trace)
 
     add_executable(test_limiter tests/test_limiter.c workers/limiter.c)
     target_include_directories(test_limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
