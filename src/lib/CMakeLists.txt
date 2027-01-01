@@ -15,6 +15,7 @@ add_library(packetsonde_lib STATIC
     reporter.c
     relay_attest.c
     json_extract.c
+    json_scan.c
     collect.c
     recipe_parse.c
     recipe_verify.c
@@ -62,6 +63,10 @@ if(BUILD_TESTING)
     add_executable(test_strbuf tests/test_strbuf.c)
     target_link_libraries(test_strbuf PRIVATE packetsonde_lib)
     add_test(NAME test_strbuf COMMAND test_strbuf)
+
+    add_executable(test_json_scan tests/test_json_scan.c)
+    target_link_libraries(test_json_scan PRIVATE packetsonde_lib)
+    add_test(NAME test_json_scan COMMAND test_json_scan)
 
     add_executable(test_json_extract tests/test_json_extract.c)
     target_link_libraries(test_json_extract PRIVATE packetsonde_lib)

@@ -83,6 +83,7 @@ set(CLI_SOURCES
     psctl/psctl_commands.c
     psctl/psctl_connection.c
     psctl/psctl_format.c
+    psctl/psctl_trace_view.c
     psctl/psctl_shell.c
     ../agent/src/platform/unix.c
 )
@@ -133,6 +134,11 @@ if(BUILD_TESTING)
     target_include_directories(test_output PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test_output PRIVATE packetsonde_lib)
     add_test(NAME test_output COMMAND test_output)
+
+    add_executable(test_psctl_trace_view tests/test_psctl_trace_view.c psctl/psctl_trace_view.c)
+    target_include_directories(test_psctl_trace_view PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/psctl)
+    target_link_libraries(test_psctl_trace_view PRIVATE packetsonde_lib)
+    add_test(NAME test_psctl_trace_view COMMAND test_psctl_trace_view)
 
     add_executable(test_limiter tests/test_limiter.c workers/limiter.c)
     target_include_directories(test_limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
