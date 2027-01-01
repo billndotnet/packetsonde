@@ -85,6 +85,7 @@ set(AGENT_CORE_SOURCES
     src/rdns.c
     src/trace_engine.c
     src/reply_meta.c
+    src/mpls_infer.c
     src/modules/icmp_traceroute.c
     src/modules/tcp_traceroute.c
     src/modules/udp_traceroute.c
@@ -273,6 +274,13 @@ target_include_directories(test_reply_meta PRIVATE
 target_link_libraries(test_reply_meta PRIVATE packetsonde_lib)
 target_compile_definitions(test_reply_meta PRIVATE PS_TESTING=1)
 add_test(NAME test_reply_meta COMMAND test_reply_meta)
+
+# Test: MPLS tunnel inference (pure)
+add_executable(test_mpls_infer tests/test_mpls_infer.c src/mpls_infer.c)
+target_include_directories(test_mpls_infer PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(test_mpls_infer PRIVATE packetsonde_lib)
+add_test(NAME test_mpls_infer COMMAND test_mpls_infer)
 
 # Test: trace engine hop pings and analysis timing (fake ops, synthetic clock)
 add_executable(test_trace_engine_ping tests/test_trace_engine_ping.c src/trace_engine.c src/reply_meta.c src/platform/unix.c)
