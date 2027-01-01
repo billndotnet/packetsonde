@@ -85,7 +85,22 @@ struct ps_ipc_server {
     int      peer_check;
     uint32_t allowed_uids[PS_IPC_MAX_ALLOWED_UIDS];
     int      allowed_uid_count;
+    /* In-process clients (ps_ipc_server_client_pair): server ends waiting for
+     * the poll loop to take them. Guarded by a lock in ipc_server.c. */
+    int      pair_open;                      /* 1 between init and shutdown */
+    int      pair_pending[PS_IPC_MAX_CLIENTS];
+    int      pair_pending_count;
 };
+
+/** Make a connected socket pair and hand one end to the server as a client;
+ *  returns the other end (close-on-exec, blocking), or -1. For the agent's
+ *  own subprocesses: the end is passed to a child, which is then a client
+ *  like any other without opening the socket node, so no file permission or
+ *  peer-uid rule changes for anyone. The only function here that may be
+ *  called from a thread other than the one running ps_ipc_server_poll(); the
+ *  server takes its end at its next poll. If the client table is full then,
+ *  the server closes its end and the caller's end reads end-of-stream. */
+int  ps_ipc_server_client_pair(struct ps_ipc_server *srv);
 
 /** Initialize with a Unix domain socket (local IPC), owner-only access
  *  (equivalent to ps_ipc_server_init_ex with world_access=0, client_uid=-1). */

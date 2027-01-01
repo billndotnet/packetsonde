@@ -86,6 +86,14 @@ grep -q '"engine":"agent"' "$TMP/o" || fail "locked: --agent-socket must be igno
 PS_AGENT_SOCKET_LOCKED=1 PS_AGENT_SOCKET="$S" TR --jsonl --socket /nonexistent/x.sock probe traceroute --engine agent 192.0.2.50 > "$TMP/o" 2>/dev/null \
     || fail "locked (--socket): exit $?"
 
+# ---- an agent that hangs up without a frame did not run the trace ----------
+: > "$TMP/empty.jsonl"
+"$FAKE" "$TMP/hup.sock" "$TMP/empty.jsonl" >/dev/null 2>&1 & HUP_PID=$!
+for _ in $(seq 1 50); do [ -S "$TMP/hup.sock" ] && break; sleep 0.05; done
+TR --jsonl probe traceroute --engine agent --agent-socket "$TMP/hup.sock" 192.0.2.50 > "$TMP/o" 2> "$TMP/e"
+rc=$?; kill "$HUP_PID" 2>/dev/null
+[ "$rc" = 1 ] && grep -q 'could not run a trace' "$TMP/e" || fail "hang-up: rc=$rc, stderr: $(cat "$TMP/e")"
+
 # ---- no analysis frame -----------------------------------------------------
 start_fake trace_frames_noanalysis.jsonl
 t0=$(date +%s)

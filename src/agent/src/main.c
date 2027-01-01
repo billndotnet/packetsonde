@@ -958,6 +958,11 @@ extern const ps_module_t ps_iface_monitor_module;
 extern const ps_module_t ps_honeypot_listener_module;
 extern const ps_module_t discovery_listener_module;
 extern const ps_module_t network_listener_module;
+#include "modules/network_listener.h"
+/* A --via traceroute subprocess becomes a client of this agent over a socket
+ * pair: it may be unable to open the socket node (owned by the client user
+ * once privileges are dropped). Called from listener threads. */
+static int agent_client_pair(void *ud) { return ps_ipc_server_client_pair(ud); }
 #ifdef HAVE_OPENSSL
 extern const ps_module_t ps_tls_probe_module;
 #endif
@@ -1326,6 +1331,7 @@ int main(int argc, char **argv)
      * PS_AGENT_LISTEN_MODE) so it stays a no-op unless the operator
      * turns it on in packetsonded.toml. */
     ps_module_registry_add(&g_registry, &discovery_listener_module);
+    ps_nl_set_agent_client_hook(agent_client_pair, &g_ipc);
     ps_module_registry_add(&g_registry, &network_listener_module);
 #ifdef HAVE_OPENSSL
     if (ps_config_get_bool(&cfg, "modules", "tls_probe", 1))

@@ -6,6 +6,7 @@
 #include "agent_transport.h"   /* ps_at_* mTLS helpers (pulls in keystore.h + openssl) */
 #include "keystore.h"
 
+#include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -385,6 +386,9 @@ int ps_ipc_server_init(struct ps_ipc_server *srv, const char *socket_path,
     return ps_ipc_server_init_ex(srv, socket_path, on_frame, userdata, NULL);
 }
 
+/* Guards pair_open / pair_pending of every server (there is one). */
+static pthread_mutex_t g_pair_lock = PTHREAD_MUTEX_INITIALIZER;
+
 int ps_ipc_server_init_ex(struct ps_ipc_server *srv, const char *socket_path,
                            ps_ipc_on_frame_fn on_frame, void *userdata,
                            const struct ps_ipc_unix_opts *opts)
@@ -398,6 +402,10 @@ int ps_ipc_server_init_ex(struct ps_ipc_server *srv, const char *socket_path,
     srv->on_frame      = on_frame;
     srv->userdata      = userdata;
     srv->client_count  = 0;
+    pthread_mutex_lock(&g_pair_lock);
+    srv->pair_pending_count = 0;
+    srv->pair_open = 1;
+    pthread_mutex_unlock(&g_pair_lock);
 
     for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++)
         srv->clients[i].fd = -1;
@@ -637,6 +645,11 @@ void ps_ipc_server_shutdown(struct ps_ipc_server *srv)
             srv->clients[i].fd = -1;
         }
     }
+    pthread_mutex_lock(&g_pair_lock);
+    srv->pair_open = 0;
+    for (int i = 0; i < srv->pair_pending_count; i++) close(srv->pair_pending[i]);
+    srv->pair_pending_count = 0;
+    pthread_mutex_unlock(&g_pair_lock);
     if (srv->listen_fd >= 0) {
         close(srv->listen_fd);
         srv->listen_fd = -1;
@@ -711,6 +724,54 @@ static int ipc_accept_client(struct ps_ipc_server *srv)
     return -1;
 }
 
+int ps_ipc_server_client_pair(struct ps_ipc_server *srv)
+{
+    int sv[2];
+    if (!srv || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    int queued = 0;
+    pthread_mutex_lock(&g_pair_lock);
+    if (srv->pair_open && srv->pair_pending_count < PS_IPC_MAX_CLIENTS) {
+        srv->pair_pending[srv->pair_pending_count++] = sv[0];
+        queued = 1;
+    }
+    pthread_mutex_unlock(&g_pair_lock);
+    if (!queued) { close(sv[0]); close(sv[1]); return -1; }
+    return sv[1];
+}
+
+/* Take the server ends queued by ps_ipc_server_client_pair() as clients.
+ * No peer check: the agent made these itself. */
+static void ipc_take_pairs(struct ps_ipc_server *srv)
+{
+    int fds[PS_IPC_MAX_CLIENTS], n;
+    pthread_mutex_lock(&g_pair_lock);
+    n = srv->pair_pending_count;
+    memcpy(fds, srv->pair_pending, sizeof(int) * (size_t)n);
+    srv->pair_pending_count = 0;
+    pthread_mutex_unlock(&g_pair_lock);
+
+    for (int k = 0; k < n; k++) {
+        int slot = -1;
+        for (int i = 0; i < PS_IPC_MAX_CLIENTS && slot < 0; i++)
+            if (srv->clients[i].fd < 0) slot = i;
+        if (slot < 0) {
+            ps_warn("ipc_server: max clients (%d) reached, rejecting in-process client", PS_IPC_MAX_CLIENTS);
+            close(fds[k]);
+            continue;
+        }
+        int fl = fcntl(fds[k], F_GETFL, 0);
+        if (fl >= 0) fcntl(fds[k], F_SETFL, fl | O_NONBLOCK);
+        srv->clients[slot].fd   = fds[k];
+        srv->clients[slot].ssl  = NULL;
+        srv->clients[slot].dead = 0;
+        ps_frame_reader_init(&srv->clients[slot].reader);
+        srv->client_count++;
+        ps_info("ipc_server: in-process client connected (slot %d, fd %d)", slot, fds[k]);
+    }
+}
+
 /*
  * Disconnect and clean up a client slot.
  */
@@ -748,6 +809,8 @@ int ps_ipc_server_poll(struct ps_ipc_server *srv, int timeout_ms)
     for (int i = 0; i < PS_IPC_MAX_CLIENTS; i++)
         if (srv->clients[i].fd >= 0 && srv->clients[i].dead)
             ipc_drop_client(srv, i);
+
+    ipc_take_pairs(srv);
 
     /* Build pollfd array: listen fds first, then active clients */
     struct pollfd fds[PS_IPC_MAX_CLIENTS + 2]; /* +2 for unix + tcp listeners */

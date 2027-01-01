@@ -174,6 +174,31 @@ int main(void)
     unsetenv("PS_AGENT_SOCKET");
     CHECK(strcmp(ps_agent_trace_socket("/tmp/explicit.sock"), "none") == 0, "locked without a socket: none, never the explicit path or the default");
     unsetenv("PS_AGENT_SOCKET_LOCKED");
+
+    /* A socket handed down by a parent agent (PS_AGENT_SOCKET_FD) wins over everything. */
+    {
+        int sv[2], pp[2];
+        char num[16], want[24];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(pp) == 0, "socket pair");
+        snprintf(num, sizeof(num), "%d", sv[1]);
+        snprintf(want, sizeof(want), "fd:%d", sv[1]);
+        setenv("PS_AGENT_SOCKET_FD", num, 1);
+        setenv("PS_AGENT_SOCKET", "/tmp/from-env.sock", 1);
+        CHECK(strcmp(ps_agent_trace_socket("/tmp/explicit.sock"), want) == 0, "inherited socket: chosen over explicit and env paths");
+        CHECK(ps_agent_trace_available(want) == 0, "inherited socket: available");
+        CHECK(ps_agent_trace_available(want) == 0 && write(sv[1], "", 0) == 0, "inherited socket: still open after the check");
+        snprintf(num, sizeof(num), "%d", pp[0]);
+        setenv("PS_AGENT_SOCKET_FD", num, 1);
+        CHECK(strcmp(ps_agent_trace_socket(NULL), "/tmp/from-env.sock") == 0, "inherited fd that is not a Unix socket: ignored");
+        setenv("PS_AGENT_SOCKET_FD", "3x", 1);
+        CHECK(strcmp(ps_agent_trace_socket(NULL), "/tmp/from-env.sock") == 0, "malformed fd number: ignored");
+        setenv("PS_AGENT_SOCKET_FD", "99999", 1);
+        CHECK(strcmp(ps_agent_trace_socket(NULL), "/tmp/from-env.sock") == 0, "fd that is not open: ignored");
+        CHECK(ps_agent_trace_available("fd:99999") != 0 && ps_agent_trace_available("fd:") != 0 && ps_agent_trace_available("fd:-1") != 0,
+              "fd: paths that name no socket: no agent");
+        unsetenv("PS_AGENT_SOCKET_FD"); unsetenv("PS_AGENT_SOCKET");
+        close(sv[0]); close(sv[1]); close(pp[0]); close(pp[1]);
+    }
     struct ps_at_result none;
     CHECK(ps_agent_trace_run("/nonexistent/dir/agent.sock", &d, &none) == -1 && none.n_hops == 0, "run: cannot connect is -1");
 

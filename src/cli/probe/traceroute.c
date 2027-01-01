@@ -289,6 +289,9 @@ static int tr_run_agent(struct tr_emit_ctx *c, const char *socket_path, int hop_
     struct ps_at_result res;
     const int rc = ps_agent_trace_run(socket_path, &req, &res);
     if (rc == -1 || rc == -2) { ps_agent_trace_free(&res); return -1; }
+    /* Hung up (or silent) before a single frame: it did not run the trace,
+     * e.g. its client table was full. */
+    if (rc == -3 && res.n_hops == 0 && !res.complete_json) { ps_agent_trace_free(&res); return -1; }
 
     int reached = 0;
     if (res.complete_json) (void)ps_jscan_key_bool(res.complete_json, "reached_destination", &reached);

@@ -241,6 +241,13 @@ target_include_directories(test_config_to_env PRIVATE
 )
 add_test(NAME test_config_to_env COMMAND test_config_to_env)
 
+# Test: in-process IPC clients (socket pair handed to a subprocess)
+add_executable(test_ipc_adopt tests/test_ipc_adopt.c src/ipc_server.c)
+target_include_directories(test_ipc_adopt PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(test_ipc_adopt PRIVATE packetsonde_lib pthread)
+add_test(NAME test_ipc_adopt COMMAND test_ipc_adopt)
+
 # Test: IPC framing
 add_executable(test_ipc_framing tests/test_ipc_framing.c src/ipc_server.c)
 target_include_directories(test_ipc_framing PRIVATE

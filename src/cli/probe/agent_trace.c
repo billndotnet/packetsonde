@@ -193,8 +193,43 @@ static int no_socket(const char *path)
     return !path || !*path || strcmp(path, "none") == 0 || strcmp(path, "-") == 0;
 }
 
+/* Is fd an open AF_UNIX stream socket? */
+static int unix_stream_fd(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int type = 0;
+    socklen_t tl = sizeof(type);
+    if (fd < 0) return 0;
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) != 0 || type != SOCK_STREAM) return 0;
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0 || ss.ss_family != AF_UNIX) return 0;
+    return 1;
+}
+
+/* "fd:N" names an inherited, already connected socket: N, or -1 if the path
+ * is not of that form or N is not such a socket. */
+static int path_fd(const char *path)
+{
+    if (!path || strncmp(path, "fd:", 3) != 0) return -1;
+    const char *p = path + 3;
+    if (!*p) return -1;
+    long n = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9' || n > 100000) return -1;
+        n = n * 10 + (*p - '0');
+    }
+    return unix_stream_fd((int)n) ? (int)n : -1;
+}
+
 const char *ps_agent_trace_socket(const char *explicit_path)
 {
+    /* An agent that starts this program may hand it a connected socket. */
+    const char *efd = getenv("PS_AGENT_SOCKET_FD");
+    if (efd && *efd && strlen(efd) < 8) {
+        static char fdpath[16];
+        snprintf(fdpath, sizeof(fdpath), "fd:%s", efd);
+        if (path_fd(fdpath) >= 0) return fdpath;
+    }
     const char *env = getenv("PS_AGENT_SOCKET");
     /* An agent that starts this program for a --via request names its own
      * socket and locks the choice: nothing on the command line (which the
@@ -227,6 +262,7 @@ static int quiet_connect(const char *path)
 int ps_agent_trace_available(const char *socket_path)
 {
     if (no_socket(socket_path)) return -1;
+    if (strncmp(socket_path, "fd:", 3) == 0) return path_fd(socket_path) >= 0 ? 0 : -1;   /* not ours to close yet */
     const int fd = quiet_connect(socket_path);
     if (fd < 0) return -1;
     close(fd);
@@ -253,7 +289,7 @@ int ps_agent_trace_run(const char *socket_path, const struct ps_at_request *req,
     if (ps_at_request_json(req, job_id, request, sizeof(request)) < 0) return -2;
 
     struct ps_ipc_conn conn;
-    conn.fd = quiet_connect(socket_path);
+    conn.fd = strncmp(socket_path, "fd:", 3) == 0 ? path_fd(socket_path) : quiet_connect(socket_path);
     if (conn.fd < 0) return -1;
 
     struct ps_at_collector *c = ps_at_collector_new(job_id, strcmp(req->method, "dublin") == 0);

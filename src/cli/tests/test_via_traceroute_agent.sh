@@ -38,12 +38,13 @@ start_fake() {  # start_fake <socket> <fixture>
     fail "stand-in agent did not start on $1"
 }
 DRIVER_PID=""
+HANDOFF=""        # when set: the driver hands its subprocess a connected socket to this path
 start_driver() {  # start_driver <PS_AGENT_SOCKET value>
     [ -n "$DRIVER_PID" ] && { kill "$DRIVER_PID" 2>/dev/null; sleep 0.3; kill -9 "$DRIVER_PID" 2>/dev/null; }
     PORT=$((30000 + RANDOM % 20000))
     PS_KEY_DIR="$KDIR" PS_AGENT_LISTEN_ENABLED=1 PS_AGENT_LISTEN_PORT="$PORT" PS_AGENT_LISTEN_KEY="agent" \
     PS_AGENT_AUTHORIZED_DIR="$ADIR" PS_PACKETSONDE_BIN="$CLI" PS_AGENT_SOCKET="$1" \
-        "$DRIVER" >"$TMP/driver.log" 2>&1 &
+        env ${HANDOFF:+PS_TEST_AGENT_CONNECT="$HANDOFF"} "$DRIVER" >"$TMP/driver.log" 2>&1 &
     DRIVER_PID=$!; PIDS="$PIDS $DRIVER_PID"
     for _ in $(seq 1 50); do nc -z 127.0.0.1 "$PORT" 2>/dev/null && break; sleep 0.1; done
     cat > "$TMP/agents.toml" <<CFG
@@ -108,5 +109,17 @@ if grep -q '"kind":"probe.traceroute.hop"' "$TMP/o"; then
 else
     echo "note: in-process tracer produced no hop here (needs raw-socket privilege); fallback path not asserted"
 fi
+
+# ---- an agent whose subprocess cannot open the socket node: handed a socket --
+# (a root-started agent that gave its socket to a client user and dropped privileges)
+start_fake "$S" trace_frames_mpls.jsonl
+HANDOFF="$S"; start_driver none; HANDOFF=""
+VIA --proto tcp --port 443 192.0.2.50 || fail "hand-off: exit $?: $(cat "$TMP/e")"
+[ "$(count '"engine":"agent"' "$TMP/o")" = 8 ] || fail "hand-off: want 7 hops and the analysis from the agent engine"
+grep -q '"method":"tcp"' "$S.request" || fail "hand-off: agent request was $(cat "$S.request" 2>/dev/null)"
+rm -f "$S.request" "$ELSE.request"
+VIA --agent-socket "$ELSE" 192.0.2.50
+[ -f "$ELSE.request" ] && fail "hand-off: a via client redirected the subprocess"
+[ -f "$S.request" ] || fail "hand-off: the request did not reach the agent"
 
 echo "test_via_traceroute_agent: OK"
