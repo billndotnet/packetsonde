@@ -277,6 +277,23 @@ static int arg_is_safe(const char *s) {
     return 1;
 }
 
+/* A via client must not choose which local socket the traceroute subprocess
+ * talks to: that is the agent's own. Remove --agent-socket in every spelling
+ * getopt accepts (any abbreviation, with "=value" or a separate value); no
+ * other traceroute option starts with "--a". av[0] is the kind. */
+static void drop_agent_socket_args(char **av, int *ac) {
+    int w = 1;
+    for (int r = 1; r < *ac; r++) {
+        if (strncmp(av[r], "--a", 3) == 0) {
+            if (!strchr(av[r], '=') && r + 1 < *ac) r++;   /* its value */
+            continue;
+        }
+        av[w++] = av[r];
+    }
+    for (int i = w; i < *ac; i++) av[i] = NULL;
+    *ac = w;
+}
+
 static void run_subprocess(struct nl_state *st,
                            bool is_probe,
                            const char *audit_kind,
@@ -735,6 +752,7 @@ static void nl_serve(struct nl_state *st, struct ps_ap_io *io, const char *peer_
             }
         }
         if (unsafe) break;
+        if (is_probe && strcmp(av[0], "traceroute") == 0) drop_agent_socket_args(av, &ac);
         run_subprocess(st, is_probe, av[0], av, ac, via_chain, vc, io);
         dispatched = 1;
     }
@@ -837,6 +855,14 @@ static int nl_init(ps_module_ctx_t *ctx) {
     st->max_clients = 64;
     const char *mc = getenv("PS_AGENT_MAX_CLIENTS");
     if (mc && *mc) st->max_clients = atoi(mc);
+    /* The traceroute subprocess runs on this agent's own trace engine: it
+     * inherits PS_AGENT_SOCKET (the agent's Unix socket, exported by main;
+     * "none" when there is none, so it never reaches some other agent) and
+     * PS_AGENT_SOCKET_LOCKED, which makes it ignore any socket named on its
+     * command line. Set here only when main has not (tests, embedding), and
+     * before the accept thread exists. */
+    if (!getenv("PS_AGENT_SOCKET"))        setenv("PS_AGENT_SOCKET", "none", 1);
+    if (!getenv("PS_AGENT_SOCKET_LOCKED")) setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
     const char *bin = getenv("PS_PACKETSONDE_BIN");
     snprintf(st->packetsonde_bin, sizeof(st->packetsonde_bin),
              "%s", (bin && *bin) ? bin : "packetsonde");

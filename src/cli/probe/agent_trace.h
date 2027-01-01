@@ -37,7 +37,10 @@ struct ps_at_result {
 
 /* 0 = agent reachable at socket_path (connects and disconnects). */
 int  ps_agent_trace_available(const char *socket_path);
-/* Resolve the socket path: explicit, else $PS_AGENT_SOCKET, else the agent's default. */
+/* Resolve the socket path: explicit, else $PS_AGENT_SOCKET, else the agent's
+ * default. With $PS_AGENT_SOCKET_LOCKED set (an agent running this program
+ * for a --via request) only $PS_AGENT_SOCKET counts. "none" or "-" means
+ * there is no agent socket: available / run then report no agent. */
 const char *ps_agent_trace_socket(const char *explicit_path);
 /* 0 ok; -1 cannot connect; -2 send failed (or bad request); -3 timed out
  * before traceroute.complete (out holds the hops that did arrive). */

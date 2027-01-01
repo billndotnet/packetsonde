@@ -187,10 +187,21 @@ void ps_agent_trace_free(struct ps_at_result *r)
 
 /* ---- socket ----------------------------------------------------------- */
 
+/* "none" / "-" / empty: this host has no agent socket to use. */
+static int no_socket(const char *path)
+{
+    return !path || !*path || strcmp(path, "none") == 0 || strcmp(path, "-") == 0;
+}
+
 const char *ps_agent_trace_socket(const char *explicit_path)
 {
-    if (explicit_path && *explicit_path) return explicit_path;
     const char *env = getenv("PS_AGENT_SOCKET");
+    /* An agent that starts this program for a --via request names its own
+     * socket and locks the choice: nothing on the command line (which the
+     * remote client wrote) may point it anywhere else. */
+    const char *locked = getenv("PS_AGENT_SOCKET_LOCKED");
+    if (locked && *locked && strcmp(locked, "0") != 0) return (env && *env) ? env : "none";
+    if (explicit_path && *explicit_path) return explicit_path;
     if (env && *env) return env;
 #ifdef __APPLE__
     return "/tmp/packetsonde-agent.sock";
@@ -215,7 +226,7 @@ static int quiet_connect(const char *path)
 
 int ps_agent_trace_available(const char *socket_path)
 {
-    if (!socket_path || !*socket_path) return -1;
+    if (no_socket(socket_path)) return -1;
     const int fd = quiet_connect(socket_path);
     if (fd < 0) return -1;
     close(fd);
@@ -234,7 +245,8 @@ int ps_agent_trace_run(const char *socket_path, const struct ps_at_request *req,
 {
     static unsigned counter;
     if (out) memset(out, 0, sizeof(*out));
-    if (!socket_path || !req || !out) return -2;
+    if (!req || !out) return -2;
+    if (no_socket(socket_path)) return -1;
 
     char job_id[64], request[1024];
     snprintf(job_id, sizeof(job_id), "cli-%ld-%u", (long)getpid(), ++counter);

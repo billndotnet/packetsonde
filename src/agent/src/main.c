@@ -1143,6 +1143,14 @@ int main(int argc, char **argv)
 #endif
     }
 
+    /* Subprocesses the agent starts (a --via `packetsonde probe traceroute`)
+     * use this agent's trace engine through this socket and no other: export
+     * the resolved path ("none" when the Unix socket is disabled) and lock it
+     * against a socket named on their command line. Done here, before any
+     * module thread exists. */
+    setenv("PS_AGENT_SOCKET", sock_path ? sock_path : "none", 1);
+    setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
+
     /* Unix socket access policy (review C2). Default: owner-only (0600) plus
      * a peer-uid check allowing root, the agent's own uid, and one client
      * user. The client user is [agent] socket_user / PS_AGENT_SOCKET_USER

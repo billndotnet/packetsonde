@@ -80,6 +80,12 @@ PS_AGENT_SOCKET="$S" TR --jsonl probe traceroute --engine agent 192.0.2.50 > "$T
 PS_AGENT_SOCKET="$S" TR --jsonl probe traceroute 192.0.2.50 > "$TMP/o" 2>/dev/null || fail "auto with agent: exit $?"
 grep -q '"engine":"agent"' "$TMP/o" || fail "auto with an agent present must use the agent"
 
+PS_AGENT_SOCKET_LOCKED=1 PS_AGENT_SOCKET="$S" TR --jsonl probe traceroute --engine agent --agent-socket /nonexistent/x.sock 192.0.2.50 > "$TMP/o" 2>/dev/null \
+    || fail "locked: exit $?"
+grep -q '"engine":"agent"' "$TMP/o" || fail "locked: --agent-socket must be ignored in favour of PS_AGENT_SOCKET"
+PS_AGENT_SOCKET_LOCKED=1 PS_AGENT_SOCKET="$S" TR --jsonl --socket /nonexistent/x.sock probe traceroute --engine agent 192.0.2.50 > "$TMP/o" 2>/dev/null \
+    || fail "locked (--socket): exit $?"
+
 # ---- no analysis frame -----------------------------------------------------
 start_fake trace_frames_noanalysis.jsonl
 t0=$(date +%s)

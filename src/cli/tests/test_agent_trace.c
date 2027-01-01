@@ -166,6 +166,14 @@ int main(void)
     unsetenv("PS_AGENT_SOCKET");
     CHECK(strstr(ps_agent_trace_socket(NULL), "agent.sock") != NULL, "socket: then the default");
     CHECK(ps_agent_trace_available("/nonexistent/dir/agent.sock") != 0, "no agent at a missing path");
+    CHECK(ps_agent_trace_available("none") != 0 && ps_agent_trace_available("-") != 0 && ps_agent_trace_available("") != 0,
+          "socket none / - / empty: no agent");
+    setenv("PS_AGENT_SOCKET", "/tmp/from-env.sock", 1);
+    setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
+    CHECK(strcmp(ps_agent_trace_socket("/tmp/explicit.sock"), "/tmp/from-env.sock") == 0, "locked: an explicit path is ignored");
+    unsetenv("PS_AGENT_SOCKET");
+    CHECK(strcmp(ps_agent_trace_socket("/tmp/explicit.sock"), "none") == 0, "locked without a socket: none, never the explicit path or the default");
+    unsetenv("PS_AGENT_SOCKET_LOCKED");
     struct ps_at_result none;
     CHECK(ps_agent_trace_run("/nonexistent/dir/agent.sock", &d, &none) == -1 && none.n_hops == 0, "run: cannot connect is -1");
 

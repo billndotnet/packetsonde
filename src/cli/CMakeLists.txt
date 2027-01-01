@@ -284,6 +284,13 @@ if(BUILD_TESTING)
         TIMEOUT 60
         ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
 
+    add_test(NAME test_via_traceroute_agent
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_via_traceroute_agent.sh)
+    set_tests_properties(test_via_traceroute_agent PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180
+        ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
+
     add_test(NAME test_probe_icmp
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_probe_icmp.sh)
     set_tests_properties(test_probe_icmp PROPERTIES
