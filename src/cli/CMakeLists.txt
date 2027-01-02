@@ -298,6 +298,13 @@ if(BUILD_TESTING)
         TIMEOUT 60
         ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
 
+    add_test(NAME test_probe_sweep
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_probe_sweep.sh)
+    set_tests_properties(test_probe_sweep PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60
+        ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
+
     add_test(NAME test_via_multihop
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_via_multihop.sh)
     set_tests_properties(test_via_multihop PROPERTIES
