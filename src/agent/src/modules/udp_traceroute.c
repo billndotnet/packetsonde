@@ -39,6 +39,7 @@
 #include "log.h"
 #include "platform/platform.h"
 #include "trace_engine.h"
+#include "trace_analysis.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -472,38 +473,11 @@ static void udp_publish_hop(ps_module_ctx_t *ctx,
                              int hop_number, const struct ps_tr_hop *hop,
                              const char *hostname, int correction)
 {
-    char buf[1024];
-    struct ps_json j;
-    ps_json_init(&j, buf, sizeof(buf));
-
-    ps_json_object_begin(&j);
-    ps_json_key_string(&j, "job_id",      job->job_id);
-    ps_json_key_string(&j, "destination", job->destination);
-    ps_json_key_string(&j, "dest_ip",     job->dest_addr_str);
-    ps_json_key_int   (&j, "hop_number",  hop_number);
-    ps_json_key_string(&j, "address",     hop->replied ? hop->addr : "");
-    ps_json_key_string(&j, "hostname",    hostname ? hostname : "");
-
-    ps_json_array_begin(&j, "rtts");
-    if (hop->replied) ps_json_array_double(&j, hop->rtt_ms);
-    ps_json_array_end(&j);
-
-    ps_json_key_bool(&j, "is_filtered", !hop->replied);
-    if (hop->replied) {   /* additive annotations (only on answered hops) */
-        ps_json_key_string(&j, "reply_kind",
-                           hop->kind == PS_TR_KIND_UNREACH ? "unreachable"
-                           : hop->kind == PS_TR_KIND_DEST ? "port_unreachable" : "time_exceeded");
-        if (hop->icmp_type >= 0) {
-            ps_json_key_int(&j, "icmp_type", hop->icmp_type);
-            ps_json_key_int(&j, "icmp_code", hop->icmp_code);
-        }
-    }
-    if (correction) ps_json_key_bool(&j, "correction", 1);
-    ps_json_object_end(&j);
-
-    if (ps_json_finish(&j) > 0) {
-        ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)j.len);
-    }
+    char buf[PS_TR_HOP_JSON_MAX];
+    int n = ps_tr_hop_json(buf, sizeof(buf), job->job_id, job->destination, job->dest_addr_str,
+                           job->af, hop_number, hop, hostname, "port_unreachable", correction);
+    if (n > 0) ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)n);
+    else       ps_warn("udp_traceroute: JSON build failed for hop %d", hop_number);
 }
 
 static void udp_publish_complete(ps_module_ctx_t *ctx,
@@ -602,10 +576,28 @@ static void udp_tr_publish_complete_op(struct ps_tr *t, int reached, int hop_cou
     udp_publish_complete(job->ctx, job, reached, hop_count, reason);
 }
 
+/* Engine op: one echo ping to a hop that answered, on our ICMP socket. */
+static uint64_t udp_tr_send_ping(struct ps_tr *t, const char *addr, uint64_t now)
+{
+    (void)now;
+    struct udp_trace_job *job = (struct udp_trace_job *)t->owner;
+    struct udp_tr_state *st = (struct udp_tr_state *)job->ctx->userdata;
+    return ps_trace_ping_send(job->ctx, job->af == AF_INET ? st->recv_sock4 : st->recv_sock6, job->af, addr);
+}
+
+/* Engine op: ping results and MPLS segments, after the trace ended. */
+static void udp_tr_publish_analysis(struct ps_tr *t)
+{
+    struct udp_trace_job *job = (struct udp_trace_job *)t->owner;
+    ps_trace_analysis_publish(job->ctx, t, job->job_id, job->destination, job->dest_addr_str);
+}
+
 static const struct ps_tr_ops udp_tr_ops = {
     .send             = udp_tr_send,
     .publish_hop      = udp_tr_publish_hop_op,
     .publish_complete = udp_tr_publish_complete_op,
+    .send_ping        = udp_tr_send_ping,
+    .publish_analysis = udp_tr_publish_analysis,
 };
 
 /* A finished trace stops being `active` but keeps its slot (`lingering`)
@@ -758,6 +750,7 @@ static int udp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     ps_tr_start(&tj->tr, &udp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
+    ps_tr_set_hop_ping(&tj->tr, job->hop_ping);
     udp_tr_reap(tj, ps_tr_now());
     return 0;
 }
@@ -773,6 +766,9 @@ static void udp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
     if (socket_id == st->recv_sock4)      resp_af = AF_INET;
     else if (socket_id == st->recv_sock6) resp_af = AF_INET6;
     else return;
+
+    /* An answer to a hop ping belongs to the ping cache, not to a trace. */
+    if (ps_trace_ping_on_packet(resp_af, pkt, len, ts_usec ? ts_usec : ps_tr_now())) return;
 
     struct udp_parse_result pr;
     if (resp_af == AF_INET) {
@@ -806,8 +802,16 @@ static void udp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
 
     enum ps_tr_kind kind = pr.is_time_exceeded ? PS_TR_KIND_TIME_EXCEEDED
                          : pr.is_unreach_other ? PS_TR_KIND_UNREACH : PS_TR_KIND_DEST;
-    if (ps_tr_on_reply(&tj->tr, ttl, attempt, kind, pr.src_addr,
-                       pr.icmp_type, pr.icmp_code, rx, now))
+    /* Everything else the reply says rides on the hop. */
+    struct ps_probe_sent sent;
+    memset(&sent, 0, sizeof(sent));
+    sent.tos_known = 1;
+    snprintf(sent.dst, sizeof(sent.dst), "%s", tj->dest_addr_str);
+    struct ps_reply_meta meta;
+    ps_reply_meta_parse(resp_af, pkt, len, &sent, &meta);
+
+    if (ps_tr_on_reply_meta(&tj->tr, ttl, attempt, kind, pr.src_addr,
+                            pr.icmp_type, pr.icmp_code, &meta, rx, now))
         udp_tr_reap(tj, now);
 }
 

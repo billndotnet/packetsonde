@@ -37,7 +37,10 @@
  * engine is deterministic under test.
  */
 
+#include <stddef.h>
 #include <stdint.h>
+
+#include "reply_meta.h"
 
 #define PS_TR_WINDOW            4      /* TTLs in flight at a time */
 #define PS_TR_MAX_ATTEMPTS      3      /* first probe + 2 retries */
@@ -53,6 +56,20 @@
 /* First probes of successive TTLs go out at least this far apart. */
 #define PS_TR_STAGGER_USEC      (25 * 1000ULL)
 #define PS_TR_LINGER_USEC       (3 * 1000000ULL) /* accept late replies this long after completion */
+#define PS_TR_HOP_JSON_MAX      4096   /* a traceroute.hop frame with the largest reply metadata */
+
+/* Hop pings: once a hop has answered with time-exceeded, its address gets
+ * one ICMP echo. The echo reply's TTL, next to the time-exceeded's, is what
+ * MPLS tunnel detection needs. Results are cached agent-wide per address and
+ * the sends are paced agent-wide, so concurrent and repeated traces through
+ * the same routers ping each of them once. */
+#define PS_TR_PING_INTERVAL_USEC  (20 * 1000ULL)        /* all traces together: one ping per interval */
+#define PS_TR_PING_TIMEOUT_USEC   (1000 * 1000ULL)
+#define PS_TR_PING_CACHE_USEC     (600 * 1000000ULL)    /* a result (answered or not) is reused this long */
+#define PS_TR_PING_CACHE_SIZE     1024
+/* After traceroute.complete, the analysis is published once every ping has
+ * settled, and no later than this. */
+#define PS_TR_ANALYSIS_WAIT_USEC  (1500 * 1000ULL)
 
 enum ps_tr_kind {
     PS_TR_KIND_NONE = 0,
@@ -77,6 +94,10 @@ struct ps_tr_hop {
     int16_t  icmp_code;
     double   rtt_ms;
     char     addr[64];      /* responder ("" = silent) */
+    struct ps_reply_meta meta;  /* what else the reply said (meta.have == 0: nothing) */
+    uint16_t ping_ref;      /* ping cache slot + 1 for this responder (0 = none yet) */
+    uint8_t  ping_mine;     /* this trace sent that ping (else it came from the cache) */
+    uint8_t  ping_skip;     /* this responder is not pinged */
 };
 
 struct ps_tr;
@@ -91,6 +112,28 @@ struct ps_tr_ops {
     void (*publish_hop)(struct ps_tr *t, int ttl, const struct ps_tr_hop *hop, int correction);
     /* The trace ended. reason: reached | unreachable | dead_gap | max_hops */
     void (*publish_complete)(struct ps_tr *t, int reached, int hop_count, const char *reason);
+    /* Optional. Send one ICMP echo request to a hop's address. Return the
+     * send timestamp in usec if the transport knows it, else 0. NULL: this
+     * trace sends no hop pings. */
+    uint64_t (*send_ping)(struct ps_tr *t, const char *addr, uint64_t now);
+    /* Optional. Called once per trace after publish_complete, when every hop
+     * ping has settled or PS_TR_ANALYSIS_WAIT_USEC has passed: publish what
+     * takes more than one reply to know (ping results, MPLS segments). */
+    void (*publish_analysis)(struct ps_tr *t);
+};
+
+enum ps_tr_ping_state { PS_TR_PING_NONE = 0, PS_TR_PING_SENT, PS_TR_PING_REPLIED, PS_TR_PING_TIMEOUT };
+
+/* One cached hop ping. */
+struct ps_tr_ping {
+    char     addr[64];
+    int      af;
+    uint8_t  state;                               /* enum ps_tr_ping_state */
+    uint8_t  reply_ttl, init_ttl, return_hops;    /* when REPLIED */
+    double   rtt_ms;                              /* when REPLIED */
+    uint64_t sent_usec;                           /* send stamp (transport clock if known) */
+    uint64_t sent_at;                             /* when it was sent, caller's clock */
+    uint64_t settled_usec;                        /* when it was answered or timed out */
 };
 
 struct ps_tr {
@@ -112,6 +155,10 @@ struct ps_tr {
     int      consec_dead_hops;      /* published silent hops since the last reply (after any_reply_seen) */
     int      reached;
     int      done;                  /* traceroute.complete published */
+    uint64_t done_usec;             /* when */
+    int      hop_ping;              /* send hop pings (ps_tr_set_hop_ping) */
+    int      analysis_done;         /* publish_analysis called */
+    uint64_t ping_wait_since;       /* waiting for the shared ping budget since then (0 = not waiting) */
     uint64_t linger_until;          /* when done: late replies accepted until then */
     struct ps_tr_hop hops[PS_TR_MAX_TTL + 1];   /* index = TTL */
 };
@@ -153,6 +200,41 @@ void ps_tr_start(struct ps_tr *t, const struct ps_tr_ops *ops, void *owner,
 int  ps_tr_on_reply(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
                     const char *addr, int icmp_type, int icmp_code,
                     uint64_t rx_usec, uint64_t now);
+
+/* As ps_tr_on_reply, and keeps what else the reply said (`meta`, may be
+ * NULL) on the hop for the module to publish. */
+int  ps_tr_on_reply_meta(struct ps_tr *t, int ttl, int attempt, enum ps_tr_kind kind,
+                         const char *addr, int icmp_type, int icmp_code,
+                         const struct ps_reply_meta *meta,
+                         uint64_t rx_usec, uint64_t now);
+
+/* Hop pings on or off for this trace (default on). Call after ps_tr_start. */
+void ps_tr_set_hop_ping(struct ps_tr *t, int enabled);
+
+/* The agent-wide ping cache. ps_tr_ping_get: the entry for an address, or
+ * NULL (never pinged, or the result has expired). ps_tr_ping_reply: an echo
+ * reply from `addr` arrived with `reply_ttl`; returns 1 if it answered a
+ * ping in flight. */
+const struct ps_tr_ping *ps_tr_ping_get(int af, const char *addr, uint64_t now);
+int  ps_tr_ping_reply(int af, const char *addr, int reply_ttl, uint64_t rx_usec);
+void ps_tr_ping_reset(void);
+/* Cache entries examined by lookups since start (a cost counter for tests and diagnostics). */
+uint64_t ps_tr_ping_stat_compares(void);   /* tests */
+
+/* The ping result for the responder of `ttl`, or NULL (silent hop, not a
+ * time-exceeded hop, pings off, not sent yet). `*cached` (may be NULL) = 1
+ * if this trace did not send the ping itself. */
+const struct ps_tr_ping *ps_tr_hop_ping(const struct ps_tr *t, int ttl, int *cached, uint64_t now);
+
+/* Build one traceroute.hop payload for an engine hop: the fields every
+ * module publishes, then the reply metadata. `dest_kind` names a destination
+ * reply for this probe type ("echo_reply", "port_unreachable", "tcp_reply").
+ * The metadata is best effort: if the frame does not fit with it, it is
+ * built without. Returns the length, or <= 0 if even that does not fit. */
+int  ps_tr_hop_json(char *buf, size_t cap, const char *job_id, const char *destination,
+                    const char *dest_ip, int af, int hop_number, const struct ps_tr_hop *hop,
+                    const char *hostname, const char *dest_kind, int correction);
+void ps_tr_set_hop_json_cap(size_t cap);   /* tests: lower the frame size limit; 0 = default */
 
 /* Drive timeouts and scheduled sends. */
 void ps_tr_tick(struct ps_tr *t, uint64_t now);

@@ -41,6 +41,7 @@
 #include "log.h"
 #include "platform/platform.h"
 #include "trace_engine.h"
+#include "trace_analysis.h"
 #include "priv_protocol.h"   /* ps_priv_wall_to_mono */
 #include "tcp_reply_capture.h"
 
@@ -415,38 +416,11 @@ static void tcp_publish_hop(ps_module_ctx_t *ctx,
                              int hop_number, const struct ps_tr_hop *hop,
                              const char *hostname, int correction)
 {
-    char buf[1024];
-    struct ps_json j;
-    ps_json_init(&j, buf, sizeof(buf));
-
-    ps_json_object_begin(&j);
-    ps_json_key_string(&j, "job_id",      job->job_id);
-    ps_json_key_string(&j, "destination", job->destination);
-    ps_json_key_string(&j, "dest_ip",     job->dest_addr_str);
-    ps_json_key_int   (&j, "hop_number",  hop_number);
-    ps_json_key_string(&j, "address",     hop->replied ? hop->addr : "");
-    ps_json_key_string(&j, "hostname",    hostname ? hostname : "");
-
-    ps_json_array_begin(&j, "rtts");
-    if (hop->replied) ps_json_array_double(&j, hop->rtt_ms);
-    ps_json_array_end(&j);
-
-    ps_json_key_bool(&j, "is_filtered", !hop->replied);
-    if (hop->replied) {   /* additive annotations (only on answered hops) */
-        ps_json_key_string(&j, "reply_kind",
-                           hop->kind == PS_TR_KIND_UNREACH ? "unreachable"
-                           : hop->kind == PS_TR_KIND_DEST ? "tcp_reply" : "time_exceeded");
-        if (hop->icmp_type >= 0) {
-            ps_json_key_int(&j, "icmp_type", hop->icmp_type);
-            ps_json_key_int(&j, "icmp_code", hop->icmp_code);
-        }
-    }
-    if (correction) ps_json_key_bool(&j, "correction", 1);
-    ps_json_object_end(&j);
-
-    if (ps_json_finish(&j) > 0) {
-        ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)j.len);
-    }
+    char buf[PS_TR_HOP_JSON_MAX];
+    int n = ps_tr_hop_json(buf, sizeof(buf), job->job_id, job->destination, job->dest_addr_str,
+                           job->af, hop_number, hop, hostname, "tcp_reply", correction);
+    if (n > 0) ctx->publish(ctx, "traceroute.hop", buf, (uint32_t)n);
+    else       ps_warn("tcp_traceroute: JSON build failed for hop %d", hop_number);
 }
 
 static void tcp_publish_complete(ps_module_ctx_t *ctx,
@@ -616,10 +590,28 @@ static void tcp_tr_publish_complete_op(struct ps_tr *t, int reached, int hop_cou
     tcp_publish_complete(job->ctx, job, reached, hop_count, reason);
 }
 
+/* Engine op: one echo ping to a hop that answered, on our ICMP socket. */
+static uint64_t tcp_tr_send_ping(struct ps_tr *t, const char *addr, uint64_t now)
+{
+    (void)now;
+    struct tcp_trace_job *job = (struct tcp_trace_job *)t->owner;
+    struct tcp_tr_state *st = (struct tcp_tr_state *)job->ctx->userdata;
+    return ps_trace_ping_send(job->ctx, job->af == AF_INET ? st->icmp_sock4 : st->icmp_sock6, job->af, addr);
+}
+
+/* Engine op: ping results and MPLS segments, after the trace ended. */
+static void tcp_tr_publish_analysis(struct ps_tr *t)
+{
+    struct tcp_trace_job *job = (struct tcp_trace_job *)t->owner;
+    ps_trace_analysis_publish(job->ctx, t, job->job_id, job->destination, job->dest_addr_str);
+}
+
 static const struct ps_tr_ops tcp_tr_ops = {
     .send             = tcp_tr_send,
     .publish_hop      = tcp_tr_publish_hop_op,
     .publish_complete = tcp_tr_publish_complete_op,
+    .send_ping        = tcp_tr_send_ping,
+    .publish_analysis = tcp_tr_publish_analysis,
 };
 
 static void tcp_tr_reap(struct tcp_trace_job *tj, uint64_t now)
@@ -781,6 +773,7 @@ static int tcp_tr_on_job(ps_module_ctx_t *ctx, const struct ps_job *job)
 
     ps_tr_start(&tj->tr, &tcp_tr_ops, tj, tj->af, tj->dest_addr_str, tj->max_hops, ps_tr_now());
     ps_tr_set_hop_wait(&tj->tr, job->hop_wait_ms);
+    ps_tr_set_hop_ping(&tj->tr, job->hop_ping);
     tcp_tr_reap(tj, ps_tr_now());
     return 0;
 }
@@ -817,9 +810,21 @@ static void tcp_tr_handle_reply(struct tcp_tr_state *st, const uint8_t *pkt, uin
     if (kind == PS_TR_KIND_DEST && strcmp(pr.src_addr, tj->dest_addr_str) != 0) return;
     if (kind != PS_TR_KIND_DEST && pr.inner_dst[0] && strcmp(pr.inner_dst, tj->dest_addr_str) != 0) return;
 
-    if (ps_tr_on_reply(&tj->tr, ttl, attempt, kind, pr.src_addr,
-                       kind == PS_TR_KIND_DEST ? -1 : pr.icmp_type,
-                       kind == PS_TR_KIND_DEST ? 0 : pr.icmp_code, rx, now))
+    /* Everything else the reply says rides on the hop: reply TTL, quoted
+     * TTL and ICMP extensions of an error; flags, window and options of the
+     * destination's SYN-ACK / RST. The source address is known here, so a
+     * rewritten source in the quote (NAT) shows too. */
+    struct ps_probe_sent sent;
+    memset(&sent, 0, sizeof(sent));
+    sent.tos_known = 1;
+    snprintf(sent.dst, sizeof(sent.dst), "%s", tj->dest_addr_str);
+    if (tj->src4.s_addr != 0) inet_ntop(AF_INET, &tj->src4, sent.src, sizeof(sent.src));
+    struct ps_reply_meta meta;
+    ps_reply_meta_parse(AF_INET, pkt, len, &sent, &meta);
+
+    if (ps_tr_on_reply_meta(&tj->tr, ttl, attempt, kind, pr.src_addr,
+                            kind == PS_TR_KIND_DEST ? -1 : pr.icmp_type,
+                            kind == PS_TR_KIND_DEST ? 0 : pr.icmp_code, &meta, rx, now))
         tcp_tr_reap(tj, now);
 }
 
@@ -830,6 +835,9 @@ static void tcp_tr_on_response(ps_module_ctx_t *ctx, const uint8_t *pkt,
     if (!st) return;
     const uint64_t now = ps_tr_now();
     const uint64_t rx  = ts_usec ? ts_usec : now;
+    /* An answer to a hop ping belongs to the ping cache, not to a trace. */
+    if (socket_id == st->icmp_sock4 && ps_trace_ping_on_packet(AF_INET, pkt, len, rx)) return;
+    if (socket_id == st->icmp_sock6 && st->icmp_sock6 >= 0) { (void)ps_trace_ping_on_packet(AF_INET6, pkt, len, rx); return; }
     if (socket_id == st->icmp_sock4)     tcp_tr_handle_reply(st, pkt, len, 0, rx, now);
     else if (socket_id == st->tcp_sock4) tcp_tr_handle_reply(st, pkt, len, 1, rx, now);
 }

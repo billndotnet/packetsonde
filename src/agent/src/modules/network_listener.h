@@ -21,4 +21,17 @@
 
 int ps_nl_open_session_window(int timeout_secs, uint16_t *out_port);
 
+/*
+ * How the listener's `packetsonde probe traceroute` subprocess reaches this
+ * agent's trace engine. `fn` returns a connected, close-on-exec socket that
+ * is already a client of the agent (ps_ipc_server_client_pair), or -1; the
+ * subprocess inherits it as fd PS_NL_AGENT_FD and is told so through
+ * PS_AGENT_SOCKET_FD. It needs no access to the agent's socket node, so this
+ * works when the agent has dropped to a user that cannot open it. `fn` is
+ * called from listener threads. Set it before the module starts. Without a
+ * hook the subprocess uses the path in PS_AGENT_SOCKET.
+ */
+#define PS_NL_AGENT_FD 3
+void ps_nl_set_agent_client_hook(int (*fn)(void *userdata), void *userdata);
+
 #endif

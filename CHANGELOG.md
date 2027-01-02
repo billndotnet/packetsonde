@@ -4,6 +4,43 @@ All notable changes to packetsonde. Format roughly follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Added — traceroute reply metadata, per-hop pings and MPLS tunnel detection
+- **Every answered hop now says everything its reply said.** `traceroute.hop` frames (ICMP / Paris, UDP, TCP, Dublin) gain optional keys, present only when the reply carried the information and always after the existing keys (`correction` stays last):
+  - `icmp_code_name` next to `icmp_code` (`admin_prohibited`, `frag_needed`, `port_unreachable`, ...).
+  - `reply`: `ttl`, `init_ttl` (the guessed start: 32 / 64 / 128 / 255), `return_hops`, `size`, `tos`, `df`, `ip_id`. On IPv6 the hop limit comes from the kernel through the privileged worker (its synthetic IPv6 header now carries it; both binaries must be upgraded together).
+  - `quote` (ICMP errors): `ttl` (the TTL our probe had when it expired: above 1 means a tunnel or a rewriting middlebox), `bytes`, and `tos_changed` / `dst_changed` / `len_changed`, plus `src_changed` where the probe's source is known (TCP). A changed address is a NAT in the path.
+  - `mpls`: the RFC 4950 label stack, `[{"label":24015,"tc":0,"s":true,"ttl":1}]`; `iface` (RFC 5837: `role`, `ifindex`, `addr`, `name`, `mtu`); `ext` (other RFC 4884 objects, hex); `mtu` (IPv4 fragmentation needed); `tcp` (the destination's SYN-ACK or RST: `flags`, `window`, `mss`, `wscale`, `sack`, `ts`).
+  ```json
+  {"job_id":"j1","destination":"example.net","dest_ip":"192.0.2.50","hop_number":6,
+   "address":"10.0.0.6","hostname":"10.0.0.6","rtts":[13.0],"is_filtered":false,
+   "reply_kind":"time_exceeded","icmp_type":11,"icmp_code":0,
+   "reply":{"ttl":247,"init_ttl":255,"return_hops":8,"size":168,"tos":0,"df":false,"ip_id":1},
+   "quote":{"ttl":1,"bytes":128,"tos_changed":false,"dst_changed":false,"len_changed":false},
+   "mpls":[{"label":24015,"tc":0,"s":true,"ttl":1}]}
+  ```
+  Reply bytes are untrusted: the parser (`src/agent/src/reply_meta.{h,c}`) is bounds-checked and tested against every truncation of its sample packets under ASan / UBSan. A frame that would not fit with metadata is published without it.
+- **One echo ping per responding hop** (ICMP / Paris, UDP, TCP traces). Once a hop has answered with time-exceeded its address gets a single ICMP echo request (id `0x5350`, TTL 64). The echo reply's TTL next to the time-exceeded's is what shows an MPLS tunnel that hides its routers. Pings never delay the trace: all traces together send at most one per 20 ms, a router is pinged once per 10 minutes however many traces cross it (agent-wide cache, 1024 entries), the destination, unreachable hops and IPv6 link-local addresses are not pinged, and `traceroute.complete` is published exactly when it was before. `"hop_ping": false` on `traceroute.request` turns them off (`psctl ping` does).
+- **New frame `traceroute.analysis`**, published once per ICMP / Paris / UDP / TCP trace after `traceroute.complete`: as soon as the trace's pings have settled, and no later than 1.5 s after it. Dublin traces publish none. Hops are not republished.
+  ```json
+  {"job_id":"j1","destination":"example.net","dest_ip":"192.0.2.50",
+   "pings":[{"address":"10.0.0.6","hop_numbers":[6],"replied":true,"ttl":58,
+             "init_ttl":64,"return_hops":6,"rtt_ms":12.9,"cached":false}],
+   "mpls_segments":[{"kind":"invisible","from_ttl":6,"to_ttl":7,"hidden_hops":4,
+                     "hidden_exact":false,"confidence":"medium",
+                     "evidence":["te_init_255_echo_init_64","return_len_gap"]}]}
+  ```
+  `mpls_segments[].kind` (after Donnet et al. and Vanaubel et al., "TNT"): `explicit` (routers show labels; nothing hidden), `implicit` (no labels, but the quoted TTL is above 1 or the time-exceeded return path is longer than the echo reply's and shrinks hop by hop; nothing hidden), `opaque` (one labelled hop whose label TTL is just under 255: about `255 - ttl` routers hidden before it), `invisible` (no labels: measured from the time-exceeded / echo-reply return lengths on routers that start them at 255 / 64, or suspected from a jump in return path length). For `opaque` and `invisible`, the hidden routers sit between `from_ttl` and `to_ttl`. Counts are estimates unless `hidden_exact`. Segments are reported, never turned into hops. The thresholds (`src/agent/src/mpls_infer.h`) are this project's and not yet tuned against live paths.
+- **Consumers:** key hops by `hop_number` (plus `flow_id` for Dublin) and replace on a later frame for the same key (`correction`); do not append. Wait for `traceroute.analysis` up to about 2.5 s after `traceroute.complete`, and do without it if it does not come (older agents, Dublin).
+- **`packetsonde probe traceroute` runs on the agent's engine.** New flags: `--engine auto|agent|local` (default `auto`: the local agent when one is listening, else the in-process tracer as before), `--agent-socket PATH` (default `$PS_AGENT_SOCKET`, then the agent's default path; the global `--socket` also counts), `--hop-wait MS`, `--no-hop-ping`. Methods map as: `--proto icmp` → `icmp`, `--proto icmp --mode paris` → `paris`, `--proto udp` → `udp`, `--proto tcp [--port N]` → `tcp`, `--mode dublin` → `dublin`. On the agent engine:
+  - `probe.traceroute.hop` evidence gains `"engine":"agent"` and, copied from the hop frame, `reply_kind`, `icmp_type`, `icmp_code`, `icmp_code_name`, `flow_id`, `mpls`, `reply`, `quote`, `mtu`, `tcp`, `iface`, `ext`; the title gains ` [MPLS <label>]`. Findings are emitted when the trace has finished, in (flow, TTL) order, one per hop (a corrected hop once).
+  - New finding `probe.traceroute.analysis`: title `MPLS: <n> tunnel segment(s), <m> hidden hop(s); after hop N: ~4 hidden hops (MPLS tunnel, invisible, medium confidence)` or `MPLS: no tunnels detected`; low-confidence segments stay in the evidence but are left out of the counts and the hidden-hop lines (the title says `(<k> low-confidence guesses not counted)`), in `psctl trace` as well; evidence `traced`, `engine`, `mpls_segments`, `pings` (`"pings_omitted":true` if the ping list of a very long path does not fit a finding).
+  - New finding `probe.traceroute.paths` for Dublin (flow count, distinct paths, divergence / convergence hops).
+  - The in-process tracer's findings are unchanged except for `"engine":"local"`.
+- **`--via` traceroutes use the remote agent's engine.** The remote agent's listener points its `packetsonde probe traceroute` subprocess at the agent's own socket (`PS_AGENT_SOCKET`, exported by the agent; `none` when the Unix socket is disabled) and locks that choice (`PS_AGENT_SOCKET_LOCKED`): `--agent-socket` in a via request is stripped and ignored. No change to the via wire protocol. The subprocess does not open the socket node: the agent makes a socket pair, keeps one end as an ordinary client of its own IPC server (`ps_ipc_server_client_pair`) and the subprocess inherits the other as descriptor 3 (`PS_AGENT_SOCKET_FD`). So it also works for an agent started as root that gave its socket to a client user (mode 0600) and dropped privileges, and with the Unix socket disabled, without any change to socket permissions or the peer-uid check. At most 4 of the agent's 8 client slots go to via traceroutes at a time, so they cannot lock out socket clients; when none is free, or the agent does not answer, the trace runs on the in-process tracer (`"engine":"local"`).
+
+### Fixed — `psctl trace` output
+- `psctl trace` in text and quiet mode printed `?` for every hop: it read `hop` / `ip` / `rtt_ms`, which the agent never sent. It now reads `hop_number` / `address` / `hostname` / `rtts`, prints hops in TTL order, counts a corrected hop once, tags hops (`[MPLS 24015 ttl=1]`, `[NAT]`, `[TOS rewritten]`), and after the analysis arrives reprints the path with lines such as `~4 hidden hops (MPLS tunnel, invisible, medium confidence)` where routers are hidden. Frames are matched on their `job_id` value instead of a substring of the payload. JSON mode passes every frame through, `traceroute.analysis` included.
+
 ### Changed — traceroute hops are published as they answer
 - **An intermediate hop no longer waits for a silent TTL in front of it.** A time-exceeded reply that arrives while an earlier TTL is still being retried is published at once instead of after that TTL's retries (up to the whole hop wait, 3.1 s by default and up to 10 s). It is not published again when the trace catches up. Destination and unreachable replies, silent hops and `traceroute.complete` still go out in TTL order, so a trace never reports a hop past its end. `traceroute.hop` frames can therefore arrive out of TTL order; consumers place them by `hop_number` (N3 already does), and `psctl` prints them as they come.
 

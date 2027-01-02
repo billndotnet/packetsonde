@@ -1,5 +1,7 @@
 #include "psctl_commands.h"
+#include "psctl_trace_view.h"
 
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -226,72 +228,38 @@ int psctl_cmd_disable(struct psctl_conn *conn, int argc, char **argv, enum psctl
 /* trace/ping helpers                                                          */
 /* -------------------------------------------------------------------------- */
 
-struct trace_ctx {
-    const char    *job_id;
-    enum psctl_fmt fmt;
-    int            done;
-    int            hop_count;
-};
-
-static void trace_frame_cb(const char *channel, const char *payload, void *ud)
+/* Receive frames for one trace job until it finishes or `timeout_ms` passes.
+ * After traceroute.complete the wait for traceroute.analysis is bounded by
+ * PSCTL_TV_ANALYSIS_GRACE_MS. Returns 1 if traceroute.complete was seen. */
+static long trace_now_ms(void)
 {
-    struct trace_ctx *ctx = ud;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
 
-    /* Only handle frames matching our job_id */
-    if (strstr(payload, ctx->job_id) == NULL) return;
-
-    if (strcmp(channel, "traceroute.hop") == 0) {
-        if (ctx->fmt == PSCTL_FMT_JSON) {
-            printf("%s\n", payload);
-        } else if (ctx->fmt == PSCTL_FMT_QUIET) {
-            /* Extract hop, ip, rtt_ms */
-            char hop_s[16] = "?", ip[64] = "?", rtt[32] = "?";
-            /* hop number */
-            char *p = strstr(payload, "\"hop\"");
-            if (p) { p += 5; while (*p == ':' || *p == ' ') p++; snprintf(hop_s, sizeof(hop_s), "%lld", strtoll(p, NULL, 10)); }
-            /* ip */
-            p = strstr(payload, "\"ip\"");
-            if (p) {
-                p += 4; while (*p == ':' || *p == ' ') p++;
-                if (*p == '"') { p++; int i = 0; while (*p && *p != '"' && i < 63) ip[i++] = *p++; ip[i] = '\0'; }
+/* The waits are deadlines on the clock: the agent sends every client every
+ * frame, so frames of other jobs must not use up this trace's time. */
+static int trace_wait(struct psctl_conn *conn, struct psctl_trace_view *view, int timeout_ms)
+{
+    char ch[CHAN_SZ], pl[PAYL_SZ];
+    long deadline = trace_now_ms() + timeout_ms;
+    int finished = 0;
+    while (!finished) {
+        const long left = deadline - trace_now_ms();
+        if (left <= 0) break;
+        const int slice = left < 500 ? (int)left : 500;
+        if (psctl_recv(conn, ch, sizeof(ch), pl, sizeof(pl), slice) == 0) {
+            const int was_complete = psctl_tv_complete_seen(view);
+            finished = psctl_tv_feed(view, ch, pl);
+            if (!was_complete && psctl_tv_complete_seen(view)) {
+                const long grace = trace_now_ms() + PSCTL_TV_ANALYSIS_GRACE_MS;
+                if (grace < deadline) deadline = grace;
             }
-            /* rtt */
-            p = strstr(payload, "\"rtt_ms\"");
-            if (p) { p += 8; while (*p == ':' || *p == ' ') p++; snprintf(rtt, sizeof(rtt), "%.2f", strtod(p, NULL)); }
-            printf("%s\t%s\t%s\n", hop_s, ip, rtt);
-        } else {
-            /* text */
-            char hop_s[16] = "?", ip[64] = "?", hostname[64] = "", rtt[32] = "?";
-            char *p = strstr(payload, "\"hop\"");
-            if (p) { p += 5; while (*p == ':' || *p == ' ') p++; snprintf(hop_s, sizeof(hop_s), "%lld", strtoll(p, NULL, 10)); }
-            p = strstr(payload, "\"ip\"");
-            if (p) {
-                p += 4; while (*p == ':' || *p == ' ') p++;
-                if (*p == '"') { p++; int i = 0; while (*p && *p != '"' && i < 63) ip[i++] = *p++; ip[i] = '\0'; }
-            }
-            p = strstr(payload, "\"hostname\"");
-            if (p) {
-                p += 10; while (*p == ':' || *p == ' ') p++;
-                if (*p == '"') { p++; int i = 0; while (*p && *p != '"' && i < 63) hostname[i++] = *p++; hostname[i] = '\0'; }
-            }
-            p = strstr(payload, "\"rtt_ms\"");
-            if (p) { p += 8; while (*p == ':' || *p == ' ') p++; snprintf(rtt, sizeof(rtt), "%.2f ms", strtod(p, NULL)); }
-
-            printf(" %3s  %-40s %-40s %s\n",
-                   hop_s,
-                   hostname[0] ? hostname : "*",
-                   ip,
-                   rtt);
         }
-        ctx->hop_count++;
-    } else if (strcmp(channel, "traceroute.complete") == 0) {
-        if (ctx->fmt == PSCTL_FMT_JSON) {
-            printf("%s\n", payload);
-        } else if (ctx->fmt == PSCTL_FMT_TEXT) {
-            printf("Trace complete (%d hops)\n", ctx->hop_count);
-        }
-        ctx->done = 1;
     }
+    psctl_tv_finish(view);
+    return psctl_tv_complete_seen(view);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -324,16 +292,9 @@ int psctl_cmd_trace(struct psctl_conn *conn, int argc, char **argv, enum psctl_f
         return -1;
     }
 
-    struct trace_ctx ctx = { job_id, fmt, 0, 0 };
-    char ch[CHAN_SZ], pl[PAYL_SZ];
-    int deadline_ms = 30000;
-    while (!ctx.done && deadline_ms > 0) {
-        if (psctl_recv(conn, ch, sizeof(ch), pl, sizeof(pl), 500) == 0) {
-            trace_frame_cb(ch, pl, &ctx);
-        }
-        deadline_ms -= 500;
-    }
-    if (!ctx.done && fmt == PSCTL_FMT_TEXT) {
+    struct psctl_trace_view view;
+    psctl_tv_init(&view, job_id, fmt, 1, stdout);
+    if (!trace_wait(conn, &view, 30000) && fmt == PSCTL_FMT_TEXT) {
         printf("Trace timed out\n");
     }
     return 0;
@@ -356,7 +317,7 @@ int psctl_cmd_ping(struct psctl_conn *conn, int argc, char **argv, enum psctl_fm
     char payload[512];
     snprintf(payload, sizeof(payload),
              "{\"job_id\":\"%s\",\"destination\":\"%s\","
-             "\"method\":\"icmp\",\"max_hops\":1}",
+             "\"method\":\"icmp\",\"max_hops\":1,\"hop_ping\":false}",
              job_id, argv[0]);
 
     if (fmt == PSCTL_FMT_TEXT) {
@@ -368,16 +329,9 @@ int psctl_cmd_ping(struct psctl_conn *conn, int argc, char **argv, enum psctl_fm
         return -1;
     }
 
-    struct trace_ctx ctx = { job_id, fmt, 0, 0 };
-    char ch[CHAN_SZ], pl[PAYL_SZ];
-    int deadline_ms = 5000;
-    while (!ctx.done && deadline_ms > 0) {
-        if (psctl_recv(conn, ch, sizeof(ch), pl, sizeof(pl), 500) == 0) {
-            trace_frame_cb(ch, pl, &ctx);
-        }
-        deadline_ms -= 500;
-    }
-    if (!ctx.done && fmt == PSCTL_FMT_TEXT) {
+    struct psctl_trace_view view;
+    psctl_tv_init(&view, job_id, fmt, 0, stdout);
+    if (!trace_wait(conn, &view, 5000) && fmt == PSCTL_FMT_TEXT) {
         printf("Ping timed out\n");
     }
     return 0;

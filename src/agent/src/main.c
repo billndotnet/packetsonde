@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 
+#include "trace_analysis.h"
 #include "build_config.h"
 #include "log.h"
 #include "config.h"
@@ -453,6 +454,9 @@ static void on_ipc_frame(int client_fd, const char *channel,
             if (sscanf(p, "\"hop_wait_ms\" : %d", &v) != 1) sscanf(p, "\"hop_wait_ms\":%d", &v);
             job.hop_wait_ms = v > 0 ? v : 0;
         }
+
+        /* Optional: "hop_ping":false turns the per-hop echo pings off. */
+        job.hop_ping = ps_trace_request_hop_ping(payload);
 
         if ((p = strstr(payload, "\"tcp_port\"")) != NULL) {
             sscanf(p, "\"tcp_port\" : %d", &job.tcp_port);
@@ -954,6 +958,11 @@ extern const ps_module_t ps_iface_monitor_module;
 extern const ps_module_t ps_honeypot_listener_module;
 extern const ps_module_t discovery_listener_module;
 extern const ps_module_t network_listener_module;
+#include "modules/network_listener.h"
+/* A --via traceroute subprocess becomes a client of this agent over a socket
+ * pair: it may be unable to open the socket node (owned by the client user
+ * once privileges are dropped). Called from listener threads. */
+static int agent_client_pair(void *ud) { return ps_ipc_server_client_pair(ud); }
 #ifdef HAVE_OPENSSL
 extern const ps_module_t ps_tls_probe_module;
 #endif
@@ -1139,6 +1148,19 @@ int main(int argc, char **argv)
 #endif
     }
 
+    /* Subprocesses the agent starts (a --via `packetsonde probe traceroute`)
+     * use this agent's trace engine through this socket and no other: export
+     * the resolved path ("none" when the Unix socket is disabled) and lock it
+     * against a socket named on their command line. Done here, before any
+     * module thread exists. */
+    setenv("PS_AGENT_SOCKET", sock_path ? sock_path : "none", 1);
+    setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
+    {   /* the descriptor a listener subprocess inherits its agent socket as */
+        char num[16];
+        snprintf(num, sizeof(num), "%d", PS_NL_AGENT_FD);
+        setenv("PS_AGENT_SOCKET_FD", num, 1);
+    }
+
     /* Unix socket access policy (review C2). Default: owner-only (0600) plus
      * a peer-uid check allowing root, the agent's own uid, and one client
      * user. The client user is [agent] socket_user / PS_AGENT_SOCKET_USER
@@ -1314,6 +1336,7 @@ int main(int argc, char **argv)
      * PS_AGENT_LISTEN_MODE) so it stays a no-op unless the operator
      * turns it on in packetsonded.toml. */
     ps_module_registry_add(&g_registry, &discovery_listener_module);
+    ps_nl_set_agent_client_hook(agent_client_pair, &g_ipc);
     ps_module_registry_add(&g_registry, &network_listener_module);
 #ifdef HAVE_OPENSSL
     if (ps_config_get_bool(&cfg, "modules", "tls_probe", 1))

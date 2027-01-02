@@ -18,6 +18,7 @@ struct ps_job {
     int      tcp_port;
     uint8_t  af;
     int      hop_wait_ms;   /* total wait for an unanswered TTL across its attempts; 0 = default (3.1 s) */
+    int      hop_ping;      /* 1: send one echo ping per responding hop (for traceroute.analysis); 0: none */
 };
 
 typedef struct ps_module ps_module_t;

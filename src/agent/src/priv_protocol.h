@@ -315,13 +315,15 @@ static inline size_t ps_priv_encode_activity(uint8_t *buf, size_t bufsz,
  * 40-byte synthetic IPv6 header: version 6, payload length, next header =
  * the socket protocol, hop limit 0, src = the sender, dst = ::. Modules detect
  * it by version nibble 6 on a v6 socket and take the source from bytes 8..23
- * (review H9). Returns 40, or 0 if out is NULL.
+ * (review H9). Byte 7 carries the hop limit the reply arrived with (0 =
+ * unknown). Returns 40, or 0 if out is NULL.
  */
 #define PS_PRIV_V6_SYNTH_HDR_LEN 40
 static inline size_t ps_priv_build_v6_synth_hdr(uint8_t *out,
                                                 const struct in6_addr *src,
                                                 uint8_t next_hdr,
-                                                uint16_t payload_len)
+                                                uint16_t payload_len,
+                                                uint8_t hop_limit)
 {
     if (!out) return 0;
     memset(out, 0, PS_PRIV_V6_SYNTH_HDR_LEN);
@@ -329,9 +331,32 @@ static inline size_t ps_priv_build_v6_synth_hdr(uint8_t *out,
     out[4] = (uint8_t)(payload_len >> 8);
     out[5] = (uint8_t)(payload_len & 0xFF);
     out[6] = next_hdr;
-    out[7] = 0;
+    out[7] = hop_limit;      /* the reply's hop limit on arrival; 0 = unknown */
     memcpy(out + 8, src, 16);
     return PS_PRIV_V6_SYNTH_HDR_LEN;
+}
+
+/* Control message type that carries the received hop limit once
+ * IPV6_RECVHOPLIMIT is set (RFC 3542). Spelled out because macOS only
+ * exposes the RFC 3542 names behind __APPLE_USE_RFC_3542. */
+#if defined(__linux__)
+#  define PS_PRIV_IPV6_HOPLIMIT 52
+#else
+#  define PS_PRIV_IPV6_HOPLIMIT 47   /* macOS, FreeBSD */
+#endif
+
+/* The received hop limit from a recvmsg() control buffer, or 0 if absent. */
+static inline uint8_t ps_priv_hop_limit_from_cmsg(struct msghdr *msg)
+{
+    if (!msg->msg_control || msg->msg_controllen < sizeof(struct cmsghdr)) return 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+        if (c->cmsg_level != IPPROTO_IPV6 || c->cmsg_type != PS_PRIV_IPV6_HOPLIMIT) continue;
+        if (c->cmsg_len < CMSG_LEN(sizeof(int))) return 0;
+        int hl;
+        memcpy(&hl, CMSG_DATA(c), sizeof(hl));
+        return (hl >= 1 && hl <= 255) ? (uint8_t)hl : 0;
+    }
+    return 0;
 }
 
 #endif /* PS_PRIV_PROTOCOL_H */

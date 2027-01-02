@@ -31,6 +31,7 @@ void ps_json_key_null(struct ps_json *j, const char *key);
 
 void ps_json_array_string(struct ps_json *j, const char *val);
 void ps_json_array_double(struct ps_json *j, double val);
+void ps_json_array_int(struct ps_json *j, int64_t val);
 
 int ps_json_finish(struct ps_json *j);
 

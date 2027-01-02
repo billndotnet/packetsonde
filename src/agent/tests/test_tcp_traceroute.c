@@ -377,16 +377,41 @@ static void test_learn_src_loopback(void)
 }
 
 #define TFAKE_MAX 64
-static struct { char ch[64]; char json[1024]; } g_tpub[TFAKE_MAX];
+static struct { char ch[64]; char json[PS_TR_HOP_JSON_MAX]; } g_tpub[TFAKE_MAX];
 static int g_tpub_n, g_thandle;
 static uint8_t g_last_pkt[64];
 static int t_create_raw(ps_module_ctx_t *c, uint8_t af, uint8_t p) { (void)c; (void)af; (void)p; return g_thandle++; }
 #define TSENT_MAX 512
 static struct { uint8_t ttl; uint16_t sport; uint32_t seq; } g_tsent[TSENT_MAX];
 static int g_tsent_n;
+/* Hop pings (ICMP echo requests with id 0x5350) are recorded apart from probes. */
+static struct { char dst[64]; int handle; uint8_t ttl; } g_ping[16];
+static int g_ping_n;
+static int record_ping(int h, uint8_t ttl, const struct sockaddr *d, const uint8_t *pkt, uint32_t len)
+{
+    if (len != PS_TR_PING_LEN || pkt[0] != 8 || pkt[4] != 0x53 || pkt[5] != 0x50) return 0;
+    if (g_ping_n < 16) {
+        g_ping[g_ping_n].handle = h; g_ping[g_ping_n].ttl = ttl;
+        inet_ntop(AF_INET, &((const struct sockaddr_in *)d)->sin_addr, g_ping[g_ping_n].dst, 64);
+    }
+    g_ping_n++;
+    return 1;
+}
+static uint32_t mk_ping_reply(uint8_t *pkt, const char *from, uint8_t ttl)
+{
+    memset(pkt, 0, 36);
+    pkt[0] = 0x45; pkt[3] = 36; pkt[8] = ttl; pkt[9] = 1;
+    inet_pton(AF_INET, from, pkt + 12);
+    pkt[24] = 0x53; pkt[25] = 0x50;
+    return 36;
+}
+static int count_chan(const char *channel);
+static int chan_index(const char *channel);
+
 static int t_send_raw(ps_module_ctx_t *c, int h, uint8_t ttl, const struct sockaddr *d,
                       const uint8_t *pkt, uint32_t len)
 {
+    if (record_ping(h, ttl, d, pkt, len)) return 0;
     (void)c; (void)h; (void)d;
     if (len <= sizeof(g_last_pkt)) memcpy(g_last_pkt, pkt, len);
     if (len >= 40 && g_tsent_n < TSENT_MAX) {
@@ -524,6 +549,8 @@ static void tctx_init(ps_module_ctx_t *ctx)
     memset(ctx, 0, sizeof(*ctx));
     ctx->create_raw_socket = t_create_raw; ctx->send_raw = t_send_raw; ctx->publish = t_publish;
     g_tpub_n = g_thandle = g_tsent_n = 0;
+    g_ping_n = 0;
+    ps_tr_ping_reset();
     setenv("PS_TRACEROUTE_RDNS", "off", 1);
     g_tnow = ps_platform_now_usec();
     ps_tr_set_clock(t_clock);
@@ -804,6 +831,146 @@ static void test_tcp_port_per_probe(void)
     tcp_tr_shutdown(&ctx);
 }
 
+/* Turn a 56-byte ICMP error into a 168-byte one: quote padded to 128 bytes
+ * (RFC 4884 length 32 words) plus an RFC 4950 label stack with one entry
+ * (label 24015, bottom of stack, TTL 1). */
+static uint32_t add_mpls_ext(uint8_t *pkt, uint8_t reply_ttl, uint8_t quoted_ttl)
+{
+    memset(pkt + 56, 0, 168 - 56);
+    pkt[8]  = reply_ttl;
+    pkt[36] = quoted_ttl;
+    pkt[25] = 32;
+    uint8_t *e = pkt + 20 + 8 + 128;
+    e[0] = 0x20;
+    e[4] = 0; e[5] = 8; e[6] = 1; e[7] = 1;
+    const uint32_t lse = (24015u << 12) | (1u << 8) | 1u;
+    e[8] = (uint8_t)(lse >> 24); e[9] = (uint8_t)(lse >> 16); e[10] = (uint8_t)(lse >> 8); e[11] = (uint8_t)lse;
+    uint32_t sum = 0;
+    for (int i = 0; i < 12; i += 2) sum += (uint32_t)((e[i] << 8) | e[i + 1]);
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    const uint16_t ck = (uint16_t)~sum;
+    e[2] = (uint8_t)(ck >> 8); e[3] = (uint8_t)ck;
+    return 168;
+}
+
+static const char *tpub_find(const char *ch, const char *needle)
+{
+    for (int i = 0; i < g_tpub_n; i++)
+        if (strcmp(g_tpub[i].ch, ch) == 0 && strstr(g_tpub[i].json, needle)) return g_tpub[i].json;
+    return NULL;
+}
+
+/* A TCP trace hop carries the ICMP error's metadata; the destination hop
+ * carries the SYN-ACK's TCP fields; a rewritten source in the quote shows. */
+static void test_tcp_hop_metadata(void)
+{
+    printf("test_tcp_hop_metadata:\n");
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("TM", "192.0.2.91", 443);
+    tcp_tr_on_job(&ctx, &r);
+    tadvance(&ctx, 100);
+    struct tcp_trace_job *j = tjob(st, "TM");
+    inet_pton(AF_INET, "198.51.100.2", &j->src4);          /* our source toward the target */
+    uint8_t pkt[256];
+    struct in_addr a;
+
+    /* TTL 1: labelled hop; the quote still carries our source. */
+    uint32_t n = mk_icmp_quote(pkt, "10.9.1.1", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0, tport(1), 1);
+    inet_pton(AF_INET, "198.51.100.2", &a); memcpy(pkt + 40, &a, 4);
+    n = add_mpls_ext(pkt, 247, 1);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    const char *f = tpub_find("traceroute.hop", "\"hop_number\":1");
+    CHECK(f && strstr(f, "\"mpls\":[{\"label\":24015,\"tc\":0,\"s\":true,\"ttl\":1}]") != NULL, "tcp meta: mpls label");
+    CHECK(f && strstr(f, "\"reply\":{\"ttl\":247,\"init_ttl\":255,\"return_hops\":8,") != NULL, "tcp meta: reply object");
+    CHECK(f && strstr(f, "\"src_changed\":false") != NULL, "tcp meta: source intact at hop 1");
+
+    /* TTL 2: behind a NAT, the quote shows a different source. */
+    n = mk_icmp_quote(pkt, "10.9.1.2", "192.0.2.91", ICMP_TYPE_TIME_EXCEEDED, 0, tport(2), 2);
+    inet_pton(AF_INET, "100.64.7.7", &a); memcpy(pkt + 40, &a, 4);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    f = tpub_find("traceroute.hop", "\"hop_number\":2");
+    CHECK(f && strstr(f, "\"src_changed\":true") != NULL, "tcp meta: rewritten source reported");
+
+    /* TTL 3: the destination's SYN-ACK with MSS 1460, window scale 7, SACK. */
+    memset(pkt, 0, sizeof(pkt));
+    uint32_t m = mk_tcp_reply(pkt, "192.0.2.91", tport(3), TCP_FLAG_SYN | TCP_FLAG_ACK, 3u + 1u);
+    pkt[8] = 52;
+    pkt[32] = 0x80;                                           /* data offset 8 words: 12 bytes of options */
+    pkt[34] = 0xff; pkt[35] = 0xff;                           /* window */
+    const uint8_t opts[12] = { 2, 4, 0x05, 0xb4, 4, 2, 1, 3, 3, 7, 1, 1 };
+    memcpy(pkt + 40, opts, sizeof(opts));
+    m += sizeof(opts);
+    tcp_tr_on_response(&ctx, pkt, m, 0, st->tcp_sock4);
+    f = tpub_find("traceroute.hop", "\"hop_number\":3");
+    CHECK(f && strstr(f, "\"reply_kind\":\"tcp_reply\",\"reply\":{\"ttl\":52,\"init_ttl\":64,\"return_hops\":12,") != NULL,
+          "tcp meta: destination hop reply ttl");
+    CHECK(f && strstr(f, "\"tcp\":{\"flags\":\"SA\",\"window\":65535,\"mss\":1460,\"wscale\":7,\"sack\":true,\"ts\":false}") != NULL,
+          "tcp meta: SYN-ACK fields on the destination hop");
+    CHECK(f && strstr(f, "\"quote\"") == NULL, "tcp meta: no quote on a TCP reply");
+    tcp_tr_shutdown(&ctx);
+}
+
+static int count_chan(const char *channel)
+{ int n = 0; for (int i = 0; i < g_tpub_n; i++) if (strcmp(g_tpub[i].ch, channel) == 0) n++; return n; }
+static int chan_index(const char *channel)
+{ for (int i = 0; i < g_tpub_n; i++) if (strcmp(g_tpub[i].ch, channel) == 0) return i; return -1; }
+
+static void tcp_ping_trace(int hop_ping)
+{
+    ps_module_ctx_t ctx; tctx_init(&ctx);
+    tcp_tr_init(&ctx);
+    struct tcp_tr_state *st = ctx.userdata;
+    struct ps_job r = tjobreq("TP", "192.0.2.96", 443);
+    r.hop_ping = hop_ping;
+    tcp_tr_on_job(&ctx, &r);
+    tadvance(&ctx, 300);
+    uint8_t pkt[256];
+    uint32_t n = mk_icmp_quote(pkt, "10.9.6.1", "192.0.2.96", ICMP_TYPE_TIME_EXCEEDED, 0, tport(1), 1);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    n = mk_icmp_quote(pkt, "10.9.6.2", "192.0.2.96", ICMP_TYPE_TIME_EXCEEDED, 0, tport(2), 2);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+    tadvance(&ctx, 60);
+    if (hop_ping) {
+        CHECK(g_ping_n == 2 && strcmp(g_ping[0].dst, "10.9.6.1") == 0 && strcmp(g_ping[1].dst, "10.9.6.2") == 0,
+              "tcp ping: one echo request to each responding hop");
+        CHECK(g_ping[0].handle == st->icmp_sock4 && g_ping[0].ttl == 64, "tcp ping: on the ICMP socket, TTL 64");
+    } else {
+        CHECK(g_ping_n == 0, "tcp hop_ping off: no echo requests");
+    }
+    memset(pkt, 0, sizeof(pkt));
+    n = mk_tcp_reply(pkt, "192.0.2.96", tport(3), TCP_FLAG_SYN | TCP_FLAG_ACK, 3u + 1u);
+    tcp_tr_on_response(&ctx, pkt, n, 0, st->tcp_sock4);
+    tadvance(&ctx, 20);
+    CHECK(count_chan("traceroute.complete") == 1, "tcp ping: trace completed");
+    if (hop_ping) {
+        CHECK(count_chan("traceroute.analysis") == 0, "tcp analysis: not before the pings settle");
+        const int hops = count_chan("traceroute.hop");
+        n = mk_ping_reply(pkt, "10.9.6.1", 250); tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+        n = mk_ping_reply(pkt, "10.9.6.2", 249); tcp_tr_on_response(&ctx, pkt, n, 0, st->icmp_sock4);
+        tadvance(&ctx, 20);
+        CHECK(count_chan("traceroute.hop") == hops, "tcp ping: replies produce no hop frames");
+    }
+    CHECK(count_chan("traceroute.analysis") == 1 && chan_index("traceroute.complete") < chan_index("traceroute.analysis"),
+          "tcp analysis: one frame, after traceroute.complete");
+    const char *f = tpub_find("traceroute.analysis", "\"job_id\":\"TP\"");
+    if (hop_ping)
+        CHECK(f && strstr(f, "{\"address\":\"10.9.6.1\",\"hop_numbers\":[1],\"replied\":true,\"ttl\":250,") &&
+              strstr(f, "{\"address\":\"10.9.6.2\",\"hop_numbers\":[2],\"replied\":true,\"ttl\":249,"), "tcp analysis: ping results");
+    else
+        CHECK(f && strstr(f, "\"pings\":[]") != NULL, "tcp hop_ping off: pings is empty");
+    tadvance(&ctx, 4000);
+    CHECK(count_chan("traceroute.analysis") == 1, "tcp analysis: exactly one");
+    tcp_tr_shutdown(&ctx);
+}
+static void test_tcp_hop_pings(void)
+{
+    printf("test_tcp_hop_pings:\n");
+    tcp_ping_trace(1);
+    tcp_ping_trace(0);
+}
+
 int main(void)
 {
     printf("=== test_tcp_traceroute ===\n");
@@ -822,6 +989,8 @@ int main(void)
     test_tcp_reply_from_capture();
     test_tcp_dead_gap();
     test_tcp_port_per_probe();
+    test_tcp_hop_metadata();
+    test_tcp_hop_pings();
 
     printf("\n%d/%d tests passed.\n", tests_passed, tests_run);
 

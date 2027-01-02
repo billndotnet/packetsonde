@@ -7,6 +7,8 @@ set -e
 BUILD_DIR="${PS_BUILD_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)/build}"
 CLI="$BUILD_DIR/src/cli/packetsonde"
 [ -x "$CLI" ] || { echo "skip: no CLI"; exit 77; }
+# These cases exercise the in-process tracer: keep a locally running agent out of it.
+export PS_AGENT_SOCKET=/nonexistent/packetsonde-agent.sock
 
 chk() {  # chk "<args>" "<expected substring in stderr>"
     out=$("$CLI" probe traceroute $1 2>&1 || true)

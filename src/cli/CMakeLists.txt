@@ -80,9 +80,11 @@ set(CLI_SOURCES
     runstate.c
     findings_util/reader.c
     findings_util/filter.c
+    probe/agent_trace.c
     psctl/psctl_commands.c
     psctl/psctl_connection.c
     psctl/psctl_format.c
+    psctl/psctl_trace_view.c
     psctl/psctl_shell.c
     ../agent/src/platform/unix.c
 )
@@ -133,6 +135,16 @@ if(BUILD_TESTING)
     target_include_directories(test_output PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test_output PRIVATE packetsonde_lib)
     add_test(NAME test_output COMMAND test_output)
+
+    add_executable(test_psctl_trace_view tests/test_psctl_trace_view.c psctl/psctl_trace_view.c)
+    target_include_directories(test_psctl_trace_view PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/psctl)
+    target_link_libraries(test_psctl_trace_view PRIVATE packetsonde_lib)
+    add_test(NAME test_psctl_trace_view COMMAND test_psctl_trace_view)
+
+    add_executable(test_agent_trace tests/test_agent_trace.c probe/agent_trace.c)
+    target_include_directories(test_agent_trace PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_agent_trace PRIVATE packetsonde_lib)
+    add_test(NAME test_agent_trace COMMAND test_agent_trace)
 
     add_executable(test_limiter tests/test_limiter.c workers/limiter.c)
     target_include_directories(test_limiter PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -272,6 +284,13 @@ if(BUILD_TESTING)
         TIMEOUT 60
         ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
 
+    add_test(NAME test_via_traceroute_agent
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_via_traceroute_agent.sh)
+    set_tests_properties(test_via_traceroute_agent PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180
+        ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
+
     add_test(NAME test_probe_icmp
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_probe_icmp.sh)
     set_tests_properties(test_probe_icmp PROPERTIES
@@ -298,6 +317,20 @@ if(BUILD_TESTING)
     set_tests_properties(test_traceroute_via_error PROPERTIES
         SKIP_RETURN_CODE 77
         TIMEOUT 60 ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
+
+    # Stand-in agent that replays recorded traceroute frames (driver only).
+    add_executable(fake_trace_agent tests/fake_trace_agent.c)
+    target_link_libraries(fake_trace_agent PRIVATE packetsonde_lib)
+
+    add_test(NAME test_psctl_trace_busy
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_psctl_trace_busy.sh)
+    set_tests_properties(test_psctl_trace_busy PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 60 ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
+    add_test(NAME test_probe_traceroute_agent
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_probe_traceroute_agent.sh)
+    set_tests_properties(test_probe_traceroute_agent PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120 ENVIRONMENT "PS_BUILD_DIR=${CMAKE_BINARY_DIR}")
 
     add_test(NAME test_traceroute_argorder
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_traceroute_argorder.sh)

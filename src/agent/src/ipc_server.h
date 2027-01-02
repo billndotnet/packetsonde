@@ -7,6 +7,9 @@
 #define PS_IPC_MAX_CHANNEL  128
 #define PS_IPC_MAX_PAYLOAD  (256 * 1024)
 #define PS_IPC_MAX_CLIENTS  8
+/* Most slots in-process clients (ps_ipc_server_client_pair) may hold at once,
+ * so the agent's own subprocesses cannot lock socket clients out. */
+#define PS_IPC_MAX_INPROC   4
 
 int ps_ipc_encode_frame(uint8_t *buf, size_t bufsz,
                         const char *channel,
@@ -42,6 +45,7 @@ struct ps_ipc_client {
     int dead;    /* write failed during a broadcast/send: reaped (closed and
                   * freed) at the start of the next poll, never mid-callback,
                   * so the frame payload a handler is using stays valid. */
+    int inproc;  /* taken from ps_ipc_server_client_pair(), not accepted */
     struct ps_frame_reader reader;
     void *ssl;   /* SSL* when this client arrived over the mTLS TCP listener;
                   * NULL for plaintext (Unix socket or non-TLS TCP). Opaque
@@ -85,7 +89,23 @@ struct ps_ipc_server {
     int      peer_check;
     uint32_t allowed_uids[PS_IPC_MAX_ALLOWED_UIDS];
     int      allowed_uid_count;
+    /* In-process clients (ps_ipc_server_client_pair): server ends waiting for
+     * the poll loop to take them. Guarded by a lock in ipc_server.c. */
+    int      pair_open;                      /* 1 between init and shutdown */
+    int      pair_pending[PS_IPC_MAX_CLIENTS];
+    int      pair_pending_count;
 };
+
+/** Make a connected socket pair and hand one end to the server as a client;
+ *  returns the other end (close-on-exec, blocking), or -1. For the agent's
+ *  own subprocesses: the end is passed to a child, which is then a client
+ *  like any other without opening the socket node, so no file permission or
+ *  peer-uid rule changes for anyone. The only function here that may be
+ *  called from a thread other than the one running ps_ipc_server_poll(); the
+ *  server takes its end at its next poll. If the client table is full then,
+ *  or PS_IPC_MAX_INPROC in-process clients are connected, the server closes
+ *  its end and the caller's end reads end-of-stream. */
+int  ps_ipc_server_client_pair(struct ps_ipc_server *srv);
 
 /** Initialize with a Unix domain socket (local IPC), owner-only access
  *  (equivalent to ps_ipc_server_init_ex with world_access=0, client_uid=-1). */

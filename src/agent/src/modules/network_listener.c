@@ -26,6 +26,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include "network_listener.h"
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -277,6 +278,30 @@ static int arg_is_safe(const char *s) {
     return 1;
 }
 
+/* A via client must not choose which local socket the traceroute subprocess
+ * talks to: that is the agent's own. Remove --agent-socket in every spelling
+ * getopt accepts (any abbreviation, with "=value" or a separate value); no
+ * other traceroute option starts with "--a". av[0] is the kind. */
+static void drop_agent_socket_args(char **av, int *ac) {
+    int w = 1;
+    for (int r = 1; r < *ac; r++) {
+        if (strncmp(av[r], "--a", 3) == 0) {
+            if (!strchr(av[r], '=') && r + 1 < *ac) r++;   /* its value */
+            continue;
+        }
+        av[w++] = av[r];
+    }
+    for (int i = w; i < *ac; i++) av[i] = NULL;
+    *ac = w;
+}
+
+static int (*g_agent_client_fn)(void *);
+static void *g_agent_client_ud;
+void ps_nl_set_agent_client_hook(int (*fn)(void *userdata), void *userdata) {
+    g_agent_client_fn = fn;
+    g_agent_client_ud = userdata;
+}
+
 static void run_subprocess(struct nl_state *st,
                            bool is_probe,
                            const char *audit_kind,
@@ -286,14 +311,32 @@ static void run_subprocess(struct nl_state *st,
     int pfd[2];
     if (pipe(pfd) != 0) return;
 
+    /* A traceroute that runs here (not forwarded to a further hop) gets a
+     * socket that is already a client of this agent. */
+    int agent_fd = -1;
+    if (is_probe && via_count == 0 && strcmp(audit_kind, "traceroute") == 0 && g_agent_client_fn)
+        agent_fd = g_agent_client_fn(g_agent_client_ud);
+
     pid_t pid = fork();
-    if (pid < 0) { close(pfd[0]); close(pfd[1]); return; }
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); if (agent_fd >= 0) close(agent_fd); return; }
 
     if (pid == 0) {
         /* child: stdout -> pipe write, stderr -> /dev/null */
         dup2(pfd[1], 1);
         int n = open("/dev/null", O_WRONLY); if (n >= 0) { dup2(n, 2); close(n); }
         close(pfd[0]); close(pfd[1]);
+        /* PS_NL_AGENT_FD is the agent's socket or nothing: the environment
+         * names that descriptor (PS_AGENT_SOCKET_FD, set at init), so it must
+         * never be some other descriptor this process happened to have open,
+         * nor free for the subprocess to open something else there. Only
+         * async-signal-safe calls here. */
+        {
+            int src = agent_fd;
+            if (src < 0) src = open("/dev/null", O_RDONLY);
+            if (src >= 0 && src != PS_NL_AGENT_FD) { dup2(src, PS_NL_AGENT_FD); close(src); }
+            else if (src == PS_NL_AGENT_FD) fcntl(src, F_SETFD, 0);
+            else close(PS_NL_AGENT_FD);
+        }
         /* argv: packetsonde --jsonl [--via X]... <verb> <kind> <args...> NULL
          *
          * verb is "probe" or "audit" depending on the request type.
@@ -319,6 +362,7 @@ static void run_subprocess(struct nl_state *st,
     }
     /* parent */
     close(pfd[1]);
+    if (agent_fd >= 0) close(agent_fd);
 
     /* Read stdout line by line; each complete line becomes a finding frame. */
     char buf[16384];
@@ -735,6 +779,7 @@ static void nl_serve(struct nl_state *st, struct ps_ap_io *io, const char *peer_
             }
         }
         if (unsafe) break;
+        if (is_probe && strcmp(av[0], "traceroute") == 0) drop_agent_socket_args(av, &ac);
         run_subprocess(st, is_probe, av[0], av, ac, via_chain, vc, io);
         dispatched = 1;
     }
@@ -837,6 +882,22 @@ static int nl_init(ps_module_ctx_t *ctx) {
     st->max_clients = 64;
     const char *mc = getenv("PS_AGENT_MAX_CLIENTS");
     if (mc && *mc) st->max_clients = atoi(mc);
+    /* The traceroute subprocess runs on this agent's own trace engine: it
+     * inherits PS_AGENT_SOCKET (the agent's Unix socket, exported by main;
+     * "none" when there is none, so it never reaches some other agent) and
+     * PS_AGENT_SOCKET_LOCKED, which makes it ignore any socket named on its
+     * command line. Where the agent registered ps_nl_set_agent_client_hook()
+     * the subprocess instead inherits a connected socket as the descriptor
+     * named by PS_AGENT_SOCKET_FD. Set here only when main has not (tests, embedding): the agent's main
+     * exports all three before any thread exists, so nothing is written to
+     * the environment here while other modules' threads may read it. */
+    if (!getenv("PS_AGENT_SOCKET"))        setenv("PS_AGENT_SOCKET", "none", 1);
+    if (!getenv("PS_AGENT_SOCKET_LOCKED")) setenv("PS_AGENT_SOCKET_LOCKED", "1", 1);
+    if (!getenv("PS_AGENT_SOCKET_FD")) {
+        char num[16];
+        snprintf(num, sizeof(num), "%d", PS_NL_AGENT_FD);
+        setenv("PS_AGENT_SOCKET_FD", num, 1);
+    }
     const char *bin = getenv("PS_PACKETSONDE_BIN");
     snprintf(st->packetsonde_bin, sizeof(st->packetsonde_bin),
              "%s", (bin && *bin) ? bin : "packetsonde");
