@@ -48,6 +48,10 @@ grep -q '203.0.113.99' "$TMP/o" && fail "mpls: another job's hop leaked in"
 grep '"kind":"probe.traceroute.analysis"' "$TMP/o" | grep -q '"hidden_hops":4' || fail "mpls: analysis lacks hidden_hops 4"
 grep '"kind":"probe.traceroute.analysis"' "$TMP/o" | grep -q '"pings":\[{"address":"10.0.0.6"' || fail "mpls: analysis lacks pings"
 grep '"kind":"probe.traceroute.analysis"' "$TMP/o" | grep -q 'MPLS: 2 tunnel segments, 4 hidden hops' || fail "mpls: analysis title"
+# A low-confidence guess stays in the evidence but out of the headline.
+grep '"kind":"probe.traceroute.analysis"' "$TMP/o" | grep -q '"hidden_hops":3' || fail "mpls: low-confidence segment missing from evidence"
+grep '"kind":"probe.traceroute.analysis"' "$TMP/o" | grep -q '(1 low-confidence guess not counted)' || fail "mpls: title does not say a guess was left out"
+grep '"kind":"probe.traceroute.analysis"' "$TMP/o" | grep -q 'after hop 4' && fail "mpls: low-confidence guess in the headline"
 if command -v python3 >/dev/null; then
     python3 -c 'import sys,json; [json.loads(l) for l in open(sys.argv[1])]' "$TMP/o" || fail "mpls: output is not valid JSON lines"
 fi
@@ -57,6 +61,7 @@ grep -q '"method":"udp"' "$S.request" || fail "default request: want method udp,
 TR --text probe traceroute --engine agent --agent-socket "$S" 192.0.2.50 > "$TMP/o" 2> "$TMP/e" || fail "text: exit $?"
 grep -q '\[MPLS 24015' "$TMP/o" || fail "text: no MPLS tag"
 grep -q '~4 hidden hops (MPLS tunnel, invisible, medium confidence)' "$TMP/o" || fail "text: no hidden-hop line: $(cat "$TMP/o")"
+grep -q 'low confidence' "$TMP/o" && fail "text: low-confidence guess shown as a hidden-hop line"
 
 # ---- request mapping -------------------------------------------------------
 req() {  # req "<args>" "<expected substring>"

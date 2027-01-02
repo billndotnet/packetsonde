@@ -153,6 +153,7 @@ static void print_segments_at(struct psctl_trace_view *v, int ttl)
     for (int i = 0; i < v->n_segs; i++) {
         const struct psctl_tv_seg *s = &v->segs[i];
         if (s->from_ttl != ttl) continue;
+        if (strcmp(s->conf, "low") == 0) continue;   /* a guess, not a finding */
         fprintf(v->out, "      %s%d hidden hop%s (MPLS tunnel, %s, %s confidence)\n",
                 s->exact ? "" : "~", s->hidden, s->hidden == 1 ? "" : "s", s->kind, s->conf);
     }

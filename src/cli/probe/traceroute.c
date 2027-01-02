@@ -188,7 +188,9 @@ static void tr_set_dest_target(struct ps_finding *f, const char *dest_ip, const 
 
 static void tr_emit_agent_analysis(struct tr_emit_ctx *c, const char *json)
 {
-    int segs = 0;
+    /* Low-confidence segments are guesses that differ between methods on the
+     * same path: they stay in the evidence and out of the headline. */
+    int segs = 0, guesses = 0;
     long hidden_total = 0;
     char detail[PS_FIND_TITLE_MAX] = "";
     size_t d = 0;
@@ -196,12 +198,13 @@ static void tr_emit_agent_analysis(struct tr_emit_ctx *c, const char *json)
         long from = 0, hidden = 0;
         int exact = 0;
         char kind[16] = "unknown", conf[12] = "low";
+        (void)ps_jscan_key_str(e, "confidence", conf, sizeof(conf));
+        if (strcmp(conf, "low") == 0) { guesses++; continue; }
         segs++;
         if (ps_jscan_key_long(e, "hidden_hops", &hidden) != 0 || hidden < 1 || hidden > 255) continue;
         (void)ps_jscan_key_long(e, "from_ttl", &from);
         (void)ps_jscan_key_bool(e, "hidden_exact", &exact);
         (void)ps_jscan_key_str(e, "kind", kind, sizeof(kind));
-        (void)ps_jscan_key_str(e, "confidence", conf, sizeof(conf));
         tr_printable(kind);
         tr_printable(conf);
         hidden_total += hidden;
@@ -209,9 +212,14 @@ static void tr_emit_agent_analysis(struct tr_emit_ctx *c, const char *json)
                          from, exact ? "" : "~", hidden, hidden == 1 ? "" : "s", kind, conf);
     }
     char title[PS_FIND_TITLE_MAX];
-    if (segs == 0) snprintf(title, sizeof(title), "MPLS: no tunnels detected");
-    else           snprintf(title, sizeof(title), "MPLS: %d tunnel segment%s, %ld hidden hop%s%s",
-                            segs, segs == 1 ? "" : "s", hidden_total, hidden_total == 1 ? "" : "s", detail);
+    size_t t = 0;
+    title[0] = '\0';
+    if (segs == 0) (void)ps_appendf(title, sizeof(title), &t, "MPLS: no tunnels detected");
+    else           (void)ps_appendf(title, sizeof(title), &t, "MPLS: %d tunnel segment%s, %ld hidden hop%s",
+                                    segs, segs == 1 ? "" : "s", hidden_total, hidden_total == 1 ? "" : "s");
+    if (guesses)   (void)ps_appendf(title, sizeof(title), &t, " (%d low-confidence guess%s not counted)",
+                                    guesses, guesses == 1 ? "" : "es");
+    (void)ps_appendf(title, sizeof(title), &t, "%s", detail);
 
     /* Segments first: if the ping list of a long path does not fit, it is
      * the part left out (and said so). */

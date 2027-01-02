@@ -139,6 +139,14 @@ int main(void)
     psctl_tv_finish(&v);
     CHECK(strstr(out(), "      1 hidden hop (MPLS tunnel, opaque, high confidence)\n") != NULL, "segment: exact, singular");
 
+    /* test_low_confidence_segment_not_shown */
+    begin(PSCTL_FMT_TEXT, 1);
+    hop("\"hop_number\":1,\"address\":\"192.0.2.1\",\"hostname\":\"192.0.2.1\",\"rtts\":[1.0],\"is_filtered\":false");
+    complete();
+    analysis("{\"kind\":\"invisible\",\"from_ttl\":1,\"to_ttl\":2,\"hidden_hops\":3,\"hidden_exact\":false,\"confidence\":\"low\",\"evidence\":[\"return_len_jump\"]}");
+    psctl_tv_finish(&v);
+    CHECK(count(out(), "hidden hop") == 0, "segment: a low-confidence guess gets no hidden-hop line");
+
     /* test_no_analysis */
     begin(PSCTL_FMT_TEXT, 1);
     hop("\"hop_number\":1,\"address\":\"192.0.2.1\",\"hostname\":\"192.0.2.1\",\"rtts\":[1.0],\"is_filtered\":false");
