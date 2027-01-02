@@ -4,6 +4,9 @@ All notable changes to packetsonde. Format roughly follows [Keep a Changelog](ht
 
 ## [Unreleased]
 
+### Fixed — `probe sweep` counted replies to other programs' pings
+- On macOS every ICMP datagram socket receives all echo replies, and a sweep matched them by sequence number alone. A traceroute or another ping running at the same time could report a dead target as up, with a wrong RTT. A reply now counts only if it carries this run's own payload.
+
 ### Added — traceroute reply metadata, per-hop pings and MPLS tunnel detection
 - **Every answered hop now says everything its reply said.** `traceroute.hop` frames (ICMP / Paris, UDP, TCP, Dublin) gain optional keys, present only when the reply carried the information and always after the existing keys (`correction` stays last):
   - `icmp_code_name` next to `icmp_code` (`admin_prohibited`, `frag_needed`, `port_unreachable`, ...).

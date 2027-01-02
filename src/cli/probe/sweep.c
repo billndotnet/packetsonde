@@ -28,7 +28,10 @@ int ps_probe_sweep_run(int argc, char **argv, const struct ps_args *opts);
  *
  * Reply->target correlation uses the ICMP sequence number = the target's
  * index (SOCK_DGRAM ICMP rewrites the id field, but echoes seq verbatim),
- * which caps a single sweep at 65535 targets.
+ * which caps a single sweep at 65535 targets. On macOS every ICMP datagram
+ * socket also receives the replies to other programs' pings, so a reply
+ * counts only if it carries this run's payload (a tag and the pid). The
+ * sender isn't compared: some hosts answer from another of their addresses.
  *
  * Targets come from argv (one or many). The UE client / agent passes a
  * target list this way; locally you can also pass them directly.
@@ -60,6 +63,13 @@ static void usage(void) {
         "Blasts one ICMP echo to every target, then collects replies en masse.\n");
 }
 
+/* The payload of every echo this run sends; a reply brings it back as is. */
+struct sweep_tag {
+    char     name[8];           /* "PSSWEEP" */
+    uint32_t pid;
+    uint32_t zero;
+};
+
 struct tgt {
     const char *host;
     char ip[64];
@@ -73,8 +83,8 @@ struct tgt {
 };
 
 /* Drain one datagram from fd (family known), match it to a target by seq. */
-static void recv_one(int fd, int family, struct tgt *t, int n,
-                     int *replied_count) {
+static void recv_one(int fd, int family, const struct sweep_tag *tag,
+                     struct tgt *t, int n, int *replied_count) {
     char rbuf[2048];
     struct sockaddr_storage from; socklen_t flen = sizeof(from);
     ssize_t r = recvfrom(fd, rbuf, sizeof(rbuf), 0,
@@ -91,6 +101,8 @@ static void recv_one(int fd, int family, struct tgt *t, int n,
     if (r < 8) return;
     uint8_t reply_type = (family == AF_INET) ? 0 : 129;
     if (icmp[0] != reply_type) return;          /* not an echo reply */
+    if (r < 8 + (ssize_t)sizeof(*tag) ||
+        memcmp(icmp + 8, tag, sizeof(*tag)) != 0) return; /* not our ping */
 
     int idx = (icmp[6] << 8) | icmp[7];         /* seq = target index */
     if (idx < 0 || idx >= n) return;
@@ -191,6 +203,7 @@ int ps_probe_sweep_run(int argc, char **argv, const struct ps_args *opts) {
     struct ps_output out; ps_output_init(&out, &oopts);
 
     uint16_t ident = (uint16_t)(getpid() & 0xffff);
+    const struct sweep_tag tag = { "PSSWEEP", (uint32_t)getpid(), 0 };
 
     /* ---- send phase: blast one echo per target ---- */
     int sent_count = 0;
@@ -200,13 +213,13 @@ int ps_probe_sweep_run(int argc, char **argv, const struct ps_args *opts) {
         if (fd < 0) continue;
         struct {
             uint8_t type, code; uint16_t checksum; uint16_t id, seq;
-            char payload[16];
+            struct sweep_tag tag;
         } pkt;
         memset(&pkt, 0, sizeof(pkt));
         pkt.type = (t[i].family == AF_INET) ? 8 : 128;
         pkt.id   = htons(ident);
         pkt.seq  = htons((uint16_t)i);          /* seq = target index */
-        memcpy(pkt.payload, "PSSWEEP", 7);
+        pkt.tag  = tag;
         if (t[i].family == AF_INET)
             pkt.checksum = icmp_checksum(&pkt, sizeof(pkt));
         gettimeofday(&t[i].sent, NULL);
@@ -237,8 +250,8 @@ int ps_probe_sweep_run(int argc, char **argv, const struct ps_args *opts) {
         int s = select(maxfd + 1, &rfds, NULL, NULL, &tv);
         if (s < 0) { if (errno == EINTR) continue; break; }
         if (s == 0) break;                       /* window elapsed */
-        if (fd4 >= 0 && FD_ISSET(fd4, &rfds)) recv_one(fd4, AF_INET, t, n, &replied);
-        if (fd6 >= 0 && FD_ISSET(fd6, &rfds)) recv_one(fd6, AF_INET6, t, n, &replied);
+        if (fd4 >= 0 && FD_ISSET(fd4, &rfds)) recv_one(fd4, AF_INET, &tag, t, n, &replied);
+        if (fd6 >= 0 && FD_ISSET(fd6, &rfds)) recv_one(fd6, AF_INET6, &tag, t, n, &replied);
     }
     if (fd4 >= 0) close(fd4);
     if (fd6 >= 0) close(fd6);
